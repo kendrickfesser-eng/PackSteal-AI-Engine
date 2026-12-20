@@ -90,6 +90,7 @@ local LOAD_ORDER = {
 	"Mover",                 -- Config, TraversalAnalyzer, LearningMemory
 	"PackDetector",          -- Config, LearningMemory, BaseFinder
 	"DeepScan",              -- Config, PackDetector
+	"VulnScan",              -- Config
 	"PerformanceEvaluator",  -- LearningMemory
 	"ObservationEngine",     -- Config, PackDetector, PursuitMonitor, BaseFinder
 	"RoutePlanner",          -- Config, TraversalAnalyzer, PursuitMonitor, LearningMemory
@@ -158,6 +159,7 @@ local PackAI = {
 	BaseFinder = Loaded.BaseFinder,
 	Mover = Loaded.Mover,
 	DeepScan = Loaded.DeepScan,
+	VulnScan = Loaded.VulnScan,
 }
 _G.PackAI = PackAI
 

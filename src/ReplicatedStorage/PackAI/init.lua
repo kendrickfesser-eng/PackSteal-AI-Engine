@@ -23,4 +23,5 @@ return {
 	BaseFinder = require(script.BaseFinder),
 	Mover = require(script.Mover),
 	DeepScan = require(script.DeepScan),
+	VulnScan = require(script.VulnScan),
 }

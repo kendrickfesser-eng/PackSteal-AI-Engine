@@ -249,8 +249,26 @@ local function printObservation()
 		tostring(base.position), tostring(base.strategy), base.confidence or 0,
 		tostring(zone.position), tostring(zone.inside),
 		tostring(pursuit.threat), closest and tostring(closest.distance) or "none"))
-	out(("mover: hops=%s blocked=%s status=%s"):format(
-		tostring(P.Mover.hopsDone), tostring(P.Mover.blockedHops), tostring(P.Mover.lastStatus)))
+	out(("mover: pace=%.2f snaps=%s hops=%s blocked=%s status=%s"):format(
+		tonumber(P.Mover.pace) or 1, tostring(P.Mover.snapBacks), tostring(P.Mover.hopsDone),
+		tostring(P.Mover.blockedHops), tostring(P.Mover.lastStatus)))
+end
+
+local function vulnScan(opts)
+	local P = engine()
+	if not P then return end
+	if busy then out("busy — wait or press Stop") return end
+	busy = true
+	local o = opts or {}
+	o.copy = true
+	out("vuln scan" .. (o.probe and " + remote probe" or "") .. " ...")
+	task.spawn(function()
+		local ok, report, text = pcall(P.VulnScan.run, o)
+		busy = false
+		if not ok then out("vuln scan failed: " .. tostring(report)) return end
+		out(text)
+		out("vuln report copied to clipboard: " .. tostring(report.copied == true))
+	end)
 end
 
 local function printCapabilities()
@@ -434,6 +452,35 @@ function HubUI.show()
 		end,
 	})
 
+	-- ----------------------------------------------------------- Vuln
+	local vulnTab = window:CreateTab("Vuln", 4483362458)
+	vulnTab:CreateSection("Exploit-surface scanner")
+	vulnTab:CreateParagraph({
+		Title = "What it finds",
+		Content = "All remotes (known/unknown + keyword hits), instant or no-LOS prompts, long-range click detectors, luck/value/owner attributes and suspicious world objects. Probe invokes RemoteFunctions with no args (pcall). Firing unknown RemoteEvents may have side effects.",
+	})
+	vulnTab:CreateButton({
+		Name = "🛡 Vuln Scan — read-only + copy report",
+		Callback = function() vulnScan({ copy = true }) end,
+	})
+	vulnTab:CreateButton({
+		Name = "🧪 Vuln Scan + probe RemoteFunctions (no args)",
+		Callback = function() vulnScan({ probe = true, fireEvents = false, copy = true }) end,
+	})
+	vulnTab:CreateButton({
+		Name = "💥 Vuln Scan + probe + fire unknown RemoteEvents",
+		Callback = function() vulnScan({ probe = true, fireEvents = true, copy = true }) end,
+	})
+	vulnTab:CreateButton({
+		Name = "📋 Copy Last Vuln Report",
+		Callback = function()
+			local P = engine()
+			if not P or not P.VulnScan.lastReport then out("no vuln report yet") return end
+			local text = P.VulnScan.summarize(P.VulnScan.lastReport)
+			out("copied: " .. tostring(P.VulnScan.copy(text)))
+		end,
+	})
+
 	-- ---------------------------------------------------- Diagnostics
 	local diagTab = window:CreateTab("Diagnostics", 4483362458)
 	diagTab:CreateSection("Engine")
@@ -451,6 +498,29 @@ function HubUI.show()
 			else
 				P.AI.stop()
 				out("auto brain OFF")
+			end
+		end,
+	})
+	diagTab:CreateSlider({
+		Name = "Movement Pace (0.15 slow .. 1 max, auto-adjusts)",
+		Range = { 0.15, 1 },
+		Increment = 0.05,
+		Suffix = "",
+		CurrentValue = (engine() and tonumber(engine().Config.TUNABLES.InitialPace)) or 0.6,
+		Flag = "MovePace",
+		Callback = function(v)
+			local P = engine()
+			if P and P.Mover and P.Mover.setPace then P.Mover.setPace(v, false) end
+			out(("movement pace set to %.2f"):format(tonumber(v) or 1))
+		end,
+	})
+	diagTab:CreateButton({
+		Name = "🔁 Reset Pace (snap counter back to 0)",
+		Callback = function()
+			local P = engine()
+			if P and P.Mover and P.Mover.setPace then
+				local p = P.Mover.setPace(P.Config.TUNABLES.InitialPace or 0.6, true)
+				out(("pace reset: %.2f, snaps=0"):format(p))
 			end
 		end,
 	})

@@ -27,6 +27,13 @@ Mover.lastStatus = "idle"
 Mover.hopsDone = 0
 Mover.blockedHops = 0
 
+-- Adaptive pace: stays at the highest speed the server does not snap back.
+-- 1.0 = full HopStep/HopStudsPerSecond; a snap-back cuts it, clean hops raise it.
+Mover.pace = Config.TUNABLES.InitialPace or 1
+Mover.snapBacks = 0
+Mover.cleanHops = 0
+Mover.lastHop = nil
+
 local function root()
 	local c = LP and LP.Character
 	return c and c:FindFirstChild("HumanoidRootPart")
@@ -69,12 +76,22 @@ end
 function Mover.snap(pos)
 	local r = root()
 	if not r then return false end
+	Mover.lastHop = nil
 	local ok = pcall(function()
 		r.AssemblyLinearVelocity = Vector3.zero
 		r.AssemblyAngularVelocity = Vector3.zero
 		r.CFrame = CFrame.new(Mover.ground(pos))
 	end)
 	return ok
+end
+
+-- Reset the adaptive pace (e.g. after the user picked a method in MovementScanner).
+function Mover.setPace(value, resetCounters)
+	local v = tonumber(value)
+	if v then Mover.pace = math.clamp(v, Config.TUNABLES.PaceMin or 0.1, 1) end
+	if resetCounters then Mover.snapBacks = 0 ; Mover.cleanHops = 0 end
+	Mover.lastHop = nil
+	return Mover.pace
 end
 
 -- ------------------------------------------------------------
@@ -90,7 +107,7 @@ local function charge(distance)
 
 	local used = 0
 	for _, h in ipairs(Mover.hops) do used = used + h.d end
-	if used + distance > Config.TUNABLES.HopStudsPerSecond then return false end
+	if used + distance > Config.TUNABLES.HopStudsPerSecond * Mover.pace then return false end
 	Mover.hops[#Mover.hops + 1] = { t = now, d = distance }
 	return true
 end
@@ -147,6 +164,12 @@ local function doHop(target, step, dir, sidestep)
 	local moved = (after.Position - before).Magnitude
 	if moved < step * 0.35 then return "blocked" end
 	Mover.hopsDone = Mover.hopsDone + 1
+	Mover.cleanHops = Mover.cleanHops + 1
+	Mover.lastHop = { from = before, to = after.Position, step = step, t = os.clock() }
+	if Mover.cleanHops >= (Config.TUNABLES.PaceRampHops or 12) and Mover.pace < 1 then
+		Mover.pace = math.min(1, Mover.pace * (Config.TUNABLES.PaceRampGain or 1.1))
+		Mover.cleanHops = 0
+	end
 	return "ok"
 end
 
@@ -175,6 +198,22 @@ function Mover.travel(target, opts)
 		if not (r and h) then
 			Mover.lastStatus = "no_character"
 			return false
+		end
+
+		-- snap-back check: did the server put us back near the last hop's start?
+		local lh = Mover.lastHop
+		if lh and os.clock() - lh.t < (Config.TUNABLES.SnapWindow or 1.0) then
+			local toD = (r.Position - lh.to).Magnitude
+			local fromD = (r.Position - lh.from).Magnitude
+			if toD > lh.step * 0.6 and fromD < lh.step * 0.5 then
+				Mover.snapBacks = Mover.snapBacks + 1
+				Mover.cleanHops = 0
+				Mover.pace = math.max(Config.TUNABLES.PaceMin or 0.15, Mover.pace * (Config.TUNABLES.PaceSnapFactor or 0.55))
+				Mover.lastHop = nil
+				Mover.lastStatus = ("snapback(%d) pace %.2f"):format(Mover.snapBacks, Mover.pace)
+				LearningMemory.push("movement", ("snap-back #%d, pace lowered to %.2f"):format(Mover.snapBacks, Mover.pace))
+				task.wait(0.12)
+			end
 		end
 
 		local flat = Vector3.new(target.X - r.Position.X, 0, target.Z - r.Position.Z)
@@ -210,7 +249,7 @@ function Mover.travel(target, opts)
 			end
 		end
 
-		local step = math.min(dist, Config.TUNABLES.HopStep, Config.TUNABLES.SingleHopMax)
+		local step = math.min(dist, Config.TUNABLES.HopStep * Mover.pace, Config.TUNABLES.SingleHopMax * Mover.pace)
 
 		if charge(step) then
 			local dir = flat.Unit

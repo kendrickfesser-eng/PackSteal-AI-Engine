@@ -44,6 +44,14 @@ Config.TUNABLES = {
 	WalkSpeedOverride = nil,       -- number; nil = use detected game maximum
 	TeleportMinDistance = 500,     -- only try a verified return remote past this
 
+	-- ==== adaptive speed (hits the limit, no snap-backs) ====
+	InitialPace = 0.6,              -- start at 60% of the hop ceiling
+	PaceMin = 0.15,                  -- never drop below this pace
+	PaceSnapFactor = 0.55,           -- pace multiplier after a server snap-back
+	PaceRampHops = 12,               -- clean hops before raising the pace again
+	PaceRampGain = 1.12,             -- pace multiplier per clean streak
+	SnapWindow = 1.0,                -- seconds after a hop in which a snap is detected
+
 	-- ==== interaction timing ====
 	AcquireVerifyTime = 1.4,       -- seconds allowed for a steal to confirm
 	DeliveryThrottle = 0.12,       -- min seconds between placement attempts
