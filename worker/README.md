@@ -3,25 +3,27 @@
 Cloudflare Worker + Durable Object that relays between the in-game console
 (`DeltaAgent.lua`, running in Delta) and FreeMilk's remote MCP client.
 
-## Setup (one time)
+## Setup (one time, fast path)
 
-1. Create a free Cloudflare account (dash.cloudflare.com). Workers are on by default.
-2. Copy your **Account ID**: Workers & Pages -> account menu -> Account ID.
-3. Create an **API token**: My Profile -> API Tokens -> Create Token -> template
-   "Edit Cloudflare Workers" -> Deploy -> copy the token.
-4. GitHub -> this repo -> Settings -> Secrets and variables -> Actions -> add:
-   - `CLOUDFLARE_API_TOKEN`
-   - `CLOUDFLARE_ACCOUNT_ID`
-5. Actions -> **deploy-worker** -> Run workflow. The log prints the URL:
+1. Free Cloudflare account: https://dash.cloudflare.com/sign-up (verify the email).
+2. Token: https://dash.cloudflare.com/profile/api-tokens -> Create Token ->
+   template "Edit Cloudflare Workers" -> Continue -> Create Token -> copy.
+3. GitHub -> this repo -> Settings -> Secrets and variables -> Actions -> add
+   `CLOUDFLARE_API_TOKEN` (that one secret is enough; wrangler finds the account).
+4. Actions -> **deploy-worker** -> Run workflow. The log prints the URL:
    `https://delta-agent.<your-subdomain>.workers.dev`
-6. FreeMilk -> Integrations -> Add MCP Server... -> paste
+5. FreeMilk -> Integrations -> Add MCP Server... -> paste
    `https://delta-agent.<your-subdomain>.workers.dev/mcp`
-7. In Delta:
+6. In Delta:
 
    ```lua
    getgenv().DELTA_AGENT_URL = "https://delta-agent.<your-subdomain>.workers.dev"
    loadstring(game:HttpGet("https://raw.githubusercontent.com/kendrickfesser-eng/PackSteal-AI-Engine/main/DeltaAgent.lua"))()
    ```
+
+If the deploy says it cannot find the account (for example a token that can't
+list accounts), add `CLOUDFLARE_ACCOUNT_ID` as a second secret (copy it from
+Workers & Pages -> account menu -> Account ID) and run the workflow again.
 
 ## MCP tools
 
