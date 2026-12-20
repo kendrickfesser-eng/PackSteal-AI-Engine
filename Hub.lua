@@ -134,7 +134,25 @@ for _, name in ipairs(LOAD_ORDER) do
 	end
 end
 
-local PackAI = loaded
+local Loaded = loaded
+local PackAI = {
+	AI = Loaded.AIController,
+	HubUI = Loaded.HubUI,
+	Config = Loaded.Config,
+	PackDetector = Loaded.PackDetector,
+	Observation = Loaded.ObservationEngine,
+	Decision = Loaded.DecisionEngine,
+	Navigation = Loaded.NavigationController,
+	RoutePlanner = Loaded.RoutePlanner,
+	Traversal = Loaded.TraversalAnalyzer,
+	Pursuit = Loaded.PursuitMonitor,
+	Carrying = Loaded.CarryingController,
+	Acquisition = Loaded.AcquisitionController,
+	Delivery = Loaded.DeliveryController,
+	Recovery = Loaded.RecoveryManager,
+	LearningMemory = Loaded.LearningMemory,
+	Performance = Loaded.PerformanceEvaluator,
+}
 _G.PackAI = PackAI
 
 -- ============================================================
