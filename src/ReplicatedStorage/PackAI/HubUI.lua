@@ -40,6 +40,7 @@ local BEST_LABEL = "★ Best pack (all zones)"
 local Rayfield = nil
 local window = nil
 local selected = BEST_LABEL
+local selectedId = nil
 
 local function engine()
 	return _G.PackAI
@@ -74,18 +75,25 @@ local function loadRayfield()
 	return nil
 end
 
+local onRefresh = nil
+
 local function onSteal()
 	local P = engine()
 	if not P or not P.StealRun then out("engine not ready") return end
 	if P.StealRun.running then out("already stealing — wait") return end
 	local choice = nil
-	if selected ~= BEST_LABEL then choice = selected end
+	if selected ~= BEST_LABEL then
+		choice = selectedId or selected
+	end
 	task.spawn(function()
-		out("Steal: " .. (choice and ("best pack in " .. choice) or "best pack (all zones)"))
-		notify("Steal", choice and ("Best pack in " .. choice) or "Scanning all zones ...", 3)
+		out("Steal: " .. (choice and ("pack " .. tostring(selected)) or "best luck pack (auto)"))
+		notify("Steal", choice and ("Stealing " .. tostring(selected)) or "Scanning all zones ...", 3)
+		local t0 = os.clock()
 		local ok, why = P.StealRun.start(choice, function(msg) out(msg) end)
-		out((ok and "done: " or "failed: ") .. tostring(why))
+		out(("%s in %.1fs: %s"):format(ok and "done" or "failed", os.clock() - t0, tostring(why)))
 		notify(ok and "Steal done" or "Steal failed", tostring(why), 5)
+		-- refresh the pack list after the run (packs change constantly)
+		if onRefresh then pcall(onRefresh) end
 	end)
 end
 
@@ -107,25 +115,45 @@ function HubUI.show()
 
 	local tab = window:CreateTab("Steal", 4483362458)
 
-	local options = { BEST_LABEL }
-	local P = engine()
-	if P and P.StealRun and P.StealRun.zoneNames then
-		for _, name in ipairs(P.StealRun.zoneNames()) do
-			if name ~= BEST_LABEL then options[#options + 1] = name end
+	local labelToId = {}
+	local function buildPackOptions()
+		local options = { BEST_LABEL }
+		labelToId = {}
+		local P = engine()
+		if P and P.PackDetector and P.PackDetector.scan then
+			local okScan, packs = pcall(P.PackDetector.scan, true, false)
+			if okScan and type(packs) == "table" then
+				for i = 1, math.min(#packs, 30) do
+					local e = packs[i]
+					local label = ("%d. %s — luck %s (%s)"):format(
+						i, tostring(e.name), tostring(e.luck or 0), tostring(e.rarity or "?"))
+					options[#options + 1] = label
+					labelToId[label] = e.id
+				end
+			end
 		end
+		return options
 	end
 
-	tab:CreateDropdown({
-		Name = "Pack",
+	local options = buildPackOptions()
+
+	local packDropdown = tab:CreateDropdown({
+		Name = "Pack (by luck)",
 		Options = options,
 		CurrentOption = { BEST_LABEL },
 		Flag = "PackChoice",
 		Callback = function(option)
 			local v = type(option) == "table" and option[1] or option
 			selected = tostring(v or BEST_LABEL)
+			selectedId = labelToId[selected]
 			out("selected: " .. selected)
 		end,
 	})
+
+	onRefresh = function()
+		local newOptions = buildPackOptions()
+		if packDropdown then pcall(function() packDropdown:Refresh(newOptions, true) end) end
+	end
 
 	tab:CreateButton({
 		Name = "⚡ Steal",
@@ -138,27 +166,27 @@ function HubUI.show()
 	local moveTab = window:CreateTab("Movement", 4483362458)
 	moveTab:CreateSection("Movement method")
 
-	local MODE_LABELS = { "walk (safe, default)", "drag", "hop", "instant" }
+	local MODE_LABELS = { "hop (fast, default)", "drag", "instant", "walk (safe)" }
 	local LABEL_TO_MODE = {
-		["walk (safe, default)"] = "walk",
+		["hop (fast, default)"] = "hop",
 		["drag"] = "drag",
-		["hop"] = "hop",
 		["instant"] = "instant",
+		["walk (safe)"] = "walk",
 	}
 
 	moveTab:CreateParagraph({
-		Title = "Max studs = the limit it stays on",
-		Content = "Find Max Studs tests 16 → 2048 stud steps and keeps the biggest one the server does not snap back. drag / hop / instant never exceed that step (32 until calibrated); a snap during travel halves it and falls back to walking.",
+		Title = "Steal movement = v35 hop engine",
+		Content = "hop (default) and drag use the v35 budget: max 200 studs per hop, 480/s, 780 per 2s — moving starts at once (no pathfinding wait). drag interpolates each hop; instant sets CFrame; walk uses the game's own MoveTo. A snap-back lowers the pace and after 5 fails the leg walks.",
 	})
 
 	moveTab:CreateDropdown({
 		Name = "Method",
 		Options = MODE_LABELS,
-		CurrentOption = { "walk (safe, default)" },
+		CurrentOption = { "hop (fast, default)" },
 		Flag = "MoveMode",
 		Callback = function(option)
 			local v = type(option) == "table" and option[1] or option
-			local m = LABEL_TO_MODE[tostring(v)] or "walk"
+			local m = LABEL_TO_MODE[tostring(v)] or "hop"
 			local P2 = engine()
 			if P2 and P2.MoveMode then
 				P2.MoveMode.setMode(m)

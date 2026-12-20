@@ -1,16 +1,16 @@
--- PackAI/MoveMode.lua — selectable movement methods + auto max-studs calibration.
+-- PackAI/MoveMode.lua — fast travel + movement methods for StealRun.
 --
--- Modes:
---   "walk"    Humanoid:MoveTo at the game's own WalkSpeed (default, safest)
---   "drag"    smooth CFrame drag: slides toward the target in safe-size chunks
---   "hop"     discrete CFrame steps of the calibrated step size
---   "instant" one CFrame set per chunk (no interpolation)
+-- Default is "hop": the same budgeted CFrame hop engine the big v35 script used
+-- (max 200 studs per hop, 480 studs per 1s window, 780 per 2s window). It
+-- starts moving immediately — no PathfindingService compute, no streaming wait.
+--   "drag"    same budgeted hops but interpolated (smooth drag, 3 heartbeats)
+--   "hop"     discrete CFrame.LookAt hops (default, fastest safe)
+--   "instant" single CFrame per chunk (no interpolation)
+--   "walk"    Humanoid:MoveTo at the game's own WalkSpeed
 --
--- Calibration finds the biggest step in studs the server does NOT snap back:
--- it tries 16 → 2048 studs, measuring real displacement and detecting
--- snap-backs (went there, pulled back). The largest step that stayed is kept
--- as `MoveMode.maxStuds`, and every mode stays on that limit (a snap during
--- travel halves it and the travel drops to walking if it still fails).
+-- Snap-back handling: the server attribute MovementGraceUntil (when the game
+-- has it) and a displacement check catch snap-backs; the pace is lowered for
+-- the rest of the leg and after 5 failures the leg walks instead.
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -20,13 +20,17 @@ local LP = Players.LocalPlayer
 
 local MoveMode = {}
 
-MoveMode.mode = "walk"
-MoveMode.maxStuds = nil       -- nil = not calibrated yet
+local BUDGET = { maxHop = 200, window1s = 480, window2s = 780 }
+
+MoveMode.mode = "hop"          -- hop (default, fast) | drag | instant | walk
+MoveMode.maxStuds = nil        -- calibrated cap (never above BUDGET.maxHop)
 MoveMode.snapBacks = 0
+MoveMode.hops = {}             -- budget ledger { t = clock, d = studs }
 MoveMode.calibrating = false
 MoveMode.lastCalibration = nil
 
 local VALID_MODES = { walk = true, drag = true, hop = true, instant = true }
+local lastGraceUntil = 0
 
 local function charHRP()
 	local c = LP and LP.Character
@@ -38,8 +42,22 @@ local function charHum()
 	return c and c:FindFirstChildOfClass("Humanoid")
 end
 
+MoveMode.charHRP = charHRP
+MoveMode.charHum = charHum
+
+local function setMode(mode)
+	if not VALID_MODES[mode] then return false end
+	MoveMode.mode = mode
+	return true
+end
+MoveMode.setMode = setMode
+
+function MoveMode.isActive()
+	return MoveMode.mode ~= "walk"
+end
+
 -- ------------------------------------------------------------
--- raycast helpers
+-- raycast helpers (ground snap + free direction for calibration/tests)
 -- ------------------------------------------------------------
 local ray = RaycastParams.new()
 do
@@ -52,7 +70,6 @@ local function setFilter()
 	ray.FilterDescendantsInstances = c and { c } or {}
 end
 
--- Ground-snap a position so a step lands on the floor, not in mid-air.
 function MoveMode.ground(pos)
 	setFilter()
 	local hit = Workspace:Raycast(Vector3.new(pos.X, pos.Y + 80, pos.Z), Vector3.new(0, -600, 0), ray)
@@ -77,44 +94,141 @@ local function freeDirection(hrp)
 	return best.Unit, bestFree
 end
 
-local function setMode(mode)
-	if not VALID_MODES[mode] then return false end
-	MoveMode.mode = mode
-	return true
-end
-
-MoveMode.setMode = setMode
-
-function MoveMode.isActive()
-	return MoveMode.mode ~= "walk"
-end
-
 -- ------------------------------------------------------------
--- one step (hop / instant = single CFrame, drag = interpolated)
+-- budget ledger (same windows as the v35 hop engine)
 -- ------------------------------------------------------------
-local function doStep(dest, interpolate)
-	local hrp = charHRP()
-	if not hrp then return false end
-	if interpolate then
-		local from = hrp.Position
-		for i = 1, 4 do
-			local a = i / 4
-			local p = from:Lerp(dest, a)
-			pcall(function() hrp.CFrame = CFrame.new(MoveMode.ground(p)) end)
-			RunService.Heartbeat:Wait()
+local function usedInWindow(seconds)
+	local now = os.clock()
+	local total = 0
+	local keep = {}
+	for _, h in ipairs(MoveMode.hops) do
+		if now - h.t <= seconds then
+			total = total + h.d
+			keep[#keep + 1] = h
 		end
-	else
-		pcall(function()
-			hrp.AssemblyLinearVelocity = Vector3.zero
-			hrp.AssemblyAngularVelocity = Vector3.zero
-			hrp.CFrame = CFrame.new(dest)
-		end)
 	end
-	return true
+	MoveMode.hops = keep
+	return total
+end
+
+local function recordHop(d)
+	MoveMode.hops[#MoveMode.hops + 1] = { t = os.clock(), d = d }
+end
+
+local function checkGraceSnap()
+	local ok, untilT = pcall(function() return LP:GetAttribute("MovementGraceUntil") end)
+	if ok and tonumber(untilT) and tonumber(untilT) > lastGraceUntil then
+		lastGraceUntil = tonumber(untilT)
+		return true
+	end
+	return false
 end
 
 -- ------------------------------------------------------------
--- calibration: find the largest step the server does not snap back
+-- travel
+-- ------------------------------------------------------------
+function MoveMode.travel(target, opts)
+	opts = opts or {}
+	local arrive = opts.arrive or 6
+	local stopWhen = opts.stopWhen
+	local t0 = os.clock()
+	local timeout = opts.maxTime or 60
+	local mode = MoveMode.mode
+	local stepCap = math.min(MoveMode.maxStuds or BUDGET.maxHop, BUDGET.maxHop)
+	local pace = 1
+	local fails = 0
+	local sideDir = 1
+	local moved = 0
+
+	while os.clock() - t0 < timeout do
+		if stopWhen and stopWhen() then
+			local hum, hrp = charHum(), charHRP()
+			if hum and hrp then pcall(function() hum:MoveTo(hrp.Position) end) end
+			return true, "stopped"
+		end
+		local hrp = charHRP()
+		local hum = charHum()
+		if not hrp then return false, "no_character" end
+		if hum and (hum.Health or 0) <= 0 then return false, "dead" end
+		if hrp.Position.Y < -200 then return false, "fell" end
+
+		local flat = Vector3.new(target.X - hrp.Position.X, 0, target.Z - hrp.Position.Z)
+		local dist = flat.Magnitude
+		if dist <= arrive then
+			if hum then pcall(function() hum:MoveTo(hrp.Position) end) end
+			return true, "arrived"
+		end
+
+		if mode == "walk" then
+			if hum then pcall(function() hum:MoveTo(target) end) end
+			task.wait(0.05)
+		else
+			local u1 = usedInWindow(1.0)
+			local u2 = usedInWindow(2.0)
+			local avail = math.min(BUDGET.window1s * pace - u1, BUDGET.window2s * pace - u2)
+			if avail >= 30 then
+				local step = math.min(dist, stepCap * pace, avail)
+				local dir = flat.Unit
+				if fails >= 2 then
+					local perp = Vector3.new(-dir.Z, 0, dir.X) * sideDir
+					dir = (dir + perp * 0.8).Unit
+				end
+				local before = hrp.Position
+				local dest = Vector3.new(before.X + dir.X * step, before.Y + 1, before.Z + dir.Z * step)
+
+				if mode == "drag" then
+					for i = 1, 3 do
+						local a = i / 3
+						pcall(function()
+							hrp.CFrame = CFrame.lookAt(before:Lerp(dest, a), dest + Vector3.new(dir.X, 0, dir.Z))
+						end)
+						RunService.Heartbeat:Wait()
+					end
+				else
+					pcall(function()
+						hrp.AssemblyLinearVelocity = Vector3.zero
+						hrp.AssemblyAngularVelocity = Vector3.zero
+						hrp.CFrame = CFrame.lookAt(dest, dest + Vector3.new(dir.X, 0, dir.Z))
+					end)
+				end
+				recordHop(step)
+				task.wait(0.03)
+
+				local hrp2 = charHRP()
+				if not hrp2 then return false, "no_character" end
+				moved = (hrp2.Position - before).Magnitude
+				if checkGraceSnap() or moved < step * 0.35 then
+					fails = fails + 1
+					MoveMode.snapBacks = MoveMode.snapBacks + 1
+					pace = math.max(0.35, pace * 0.6)
+					if fails >= 5 then
+						mode = "walk" -- too many: finish this leg walking
+					elseif fails >= 2 then
+						sideDir = -sideDir
+					else
+						MoveMode.maxStuds = math.max(16, math.floor(stepCap * 0.6))
+						stepCap = MoveMode.maxStuds
+					end
+				else
+					fails = 0
+				end
+			else
+				-- budget spent for this window: nudge with walking + tiny wait
+				if hum then pcall(function() hum:MoveTo(target) end) end
+				task.wait(0.03)
+			end
+		end
+	end
+
+	local hrp = charHRP()
+	if hrp and Vector3.new(target.X - hrp.Position.X, 0, target.Z - hrp.Position.Z).Magnitude <= arrive + 6 then
+		return true, "arrived_late"
+	end
+	return false, "timeout"
+end
+
+-- ------------------------------------------------------------
+-- calibration (max studs the server accepts in one step)
 -- ------------------------------------------------------------
 local CALIBRATION_STEPS = { 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048 }
 
@@ -138,7 +252,7 @@ function MoveMode.calibrate(log)
 			r.AssemblyLinearVelocity = Vector3.zero
 			r.CFrame = CFrame.new(startPos)
 		end)
-		task.wait(0.12)
+		task.wait(0.1)
 		r = charHRP()
 		if not r then break end
 		local before = r.Position
@@ -146,7 +260,7 @@ function MoveMode.calibrate(log)
 		local okSet = pcall(function() r.CFrame = CFrame.new(dest) end)
 
 		local maxD, finalD = 0, 0
-		local samples = { 0.10, 0.30, 0.55 }
+		local samples = { 0.08, 0.25, 0.5 }
 		local t0 = os.clock()
 		for _, mark in ipairs(samples) do
 			local dt = mark - (os.clock() - t0)
@@ -177,7 +291,7 @@ function MoveMode.calibrate(log)
 		if verdict == "OK" then
 			maxOK = step
 		else
-			break -- first failure is the limit (or the map blocked the ray)
+			break
 		end
 	end
 
@@ -189,134 +303,35 @@ function MoveMode.calibrate(log)
 		end)
 	end
 
-	MoveMode.maxStuds = (maxOK > 0) and maxOK or 8
+	MoveMode.maxStuds = (maxOK > 0) and math.min(maxOK, BUDGET.maxHop) or 16
 	MoveMode.calibrating = false
 	MoveMode.lastCalibration = results
-	log(("MAX SAFE STEP = %d studs — every mode now stays on that limit"):format(MoveMode.maxStuds))
+	log(("MAX SAFE STEP = %d studs (hop engine uses at most %d per hop)"):format(
+		maxOK > 0 and maxOK or 0, MoveMode.maxStuds))
 	return MoveMode.maxStuds, results
 end
 
--- ------------------------------------------------------------
--- travel with the selected method, capped at maxStuds
--- returns true when arrived, false + reason otherwise
--- ("fallback_walk" = let the walker handle the rest)
--- ------------------------------------------------------------
-local function flatDistTo(a, b)
-	return Vector3.new(b.X - a.X, 0, b.Z - a.Z).Magnitude
-end
-
-function MoveMode.travel(target, opts)
-	opts = opts or {}
-	local arrive = opts.arrive or 6
-	if MoveMode.mode == "walk" then return false, "fallback_walk" end
-
-	if not MoveMode.maxStuds then
-		-- Not calibrated yet: use a safe default step instead of blocking the
-		-- journey with a long calibration (press Find Max Studs in the tab).
-		MoveMode.defaultUsed = true
-	end
-
-	local hrp = charHRP()
-	if not hrp then return false, "no_character" end
-	if flatDistTo(hrp.Position, target) <= arrive then return true, "arrived" end
-
-	local t0 = os.clock()
-	local timeout = opts.maxTime or math.clamp(flatDistTo(hrp.Position, target) / 20 + 10, 10, 120)
-	local step = math.max(8, MoveMode.maxStuds or 32)
-	local fails = 0
-	local interpolate = (MoveMode.mode == "drag")
-
-	while os.clock() - t0 < timeout do
-		if opts.stopWhen and opts.stopWhen() then return true, "stopped" end
-		local r = charHRP()
-		local hum = charHum()
-		if not r then return false, "no_character" end
-		if hum and (hum.Health or 0) <= 0 then return false, "dead" end
-		if r.Position.Y < -150 then return false, "fell" end
-
-		local flat = Vector3.new(target.X - r.Position.X, 0, target.Z - r.Position.Z)
-		local dist = flat.Magnitude
-		if dist <= arrive then return true, "arrived" end
-
-		local dir = flat.Unit
-		local thisStep = math.min(step, dist)
-		local before = r.Position
-		local dest = MoveMode.ground(before + dir * thisStep)
-
-		doStep(dest, interpolate)
-		task.wait(0.08)
-
-		local r2 = charHRP()
-		if not r2 then return false, "no_character" end
-		local movedEarly = (r2.Position - before).Magnitude
-		task.wait(0.22)
-		local r3 = charHRP()
-		if not r3 then return false, "no_character" end
-		local movedLate = (r3.Position - before).Magnitude
-
-		if movedEarly >= thisStep * 0.5 and movedLate < movedEarly * 0.55 then
-			-- went there, got pulled back: snap-back -> stay lower
-			MoveMode.snapBacks = MoveMode.snapBacks + 1
-			step = math.max(8, math.floor(step * 0.5))
-			MoveMode.maxStuds = math.min(MoveMode.maxStuds or step, step)
-			fails = fails + 1
-			if fails >= 2 then
-				return false, "fallback_walk"
-			end
-		elseif movedLate >= thisStep * 0.55 then
-			fails = 0
-		else
-			-- blocked by geometry -> the walker pathfinds around it
-			return false, "fallback_walk"
-		end
-	end
-	return false, "timeout"
-end
-
--- Reset the calibrated limit so the next use calibrates again.
 function MoveMode.resetCalibration()
 	MoveMode.maxStuds = nil
 	MoveMode.lastCalibration = nil
 	MoveMode.snapBacks = 0
 end
 
--- Movement-tab test buttons: do one visible test move with `mode` and report
--- what really happened (arrived / snap / blocked). No guessing.
+-- Movement-tab test: one visible move with `mode`, reports what really happened.
 function MoveMode.test(mode)
 	if not VALID_MODES[mode] then return false, "bad_mode" end
 	local hrp = charHRP()
 	if not hrp then return false, "no_character" end
 	local dir = freeDirection(hrp)
-	local dist
-	if mode == "walk" then
-		dist = 24
-	else
-		dist = math.min(MoveMode.maxStuds or 32, 64)
-	end
-	local target = hrp.Position + dir * dist
-
-	if mode == "walk" then
-		local hum = charHum()
-		if not hum then return false, "no_character" end
-		local before = hrp.Position
-		pcall(function() hum:MoveTo(MoveMode.ground(target)) end)
-		local t0 = os.clock()
-		while os.clock() - t0 < 2.0 do
-			task.wait(0.1)
-			local r = charHRP()
-			if not r then return false, "no_character" end
-			if (r.Position - before).Magnitude >= dist * 0.6 then return true, "arrived" end
-		end
-		return false, "did_not_move"
-	end
-
+	local target = hrp.Position + dir * (mode == "walk" and 24 or 80)
 	local prev = MoveMode.mode
 	MoveMode.mode = mode
-	local ok, why = MoveMode.travel(target, { arrive = 4, maxTime = 6 })
+	local ok, why = MoveMode.travel(target, { arrive = 6, maxTime = 5 })
 	MoveMode.mode = prev
-	if ok then return true, why end
-	if why == "fallback_walk" then return false, "snap_or_blocked" end
-	return false, why
+	if mode == "walk" and not ok then
+		return false, why == "timeout" and "did_not_move" or why
+	end
+	return ok, why
 end
 
 return MoveMode

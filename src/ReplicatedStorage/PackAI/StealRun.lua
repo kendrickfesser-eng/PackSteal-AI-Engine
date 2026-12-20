@@ -177,11 +177,20 @@ function StealRun.scanAll()
 	return entries, streamed
 end
 
--- pick(entries, zoneName) -> the best luck pack that is still available
-function StealRun.pick(entries, zoneName)
+-- pick(entries, choice) -> the chosen pack id (from the dropdown) or the best
+-- luck pack that is still available when choice is nil.
+function StealRun.pick(entries, choice)
 	if type(entries) ~= "table" then return nil end
+	if choice ~= nil then
+		local want = tostring(choice)
+		for _, e in ipairs(entries) do
+			if tostring(e.id) == want and PackDetector.isAvailable(e) then
+				return e
+			end
+		end
+	end
 	for _, e in ipairs(entries) do
-		if entryInZone(e, zoneName) and PackDetector.isAvailable(e) and not PackDetector.isBlacklisted(e.id) then
+		if PackDetector.isAvailable(e) and not PackDetector.isBlacklisted(e.id) then
 			return e
 		end
 	end
@@ -298,57 +307,25 @@ local function walkTimeout(dist, hum)
 	return math.clamp(dist / ws * 1.8 + 12, 15, 180)
 end
 
--- travel(target, opts) — uses the Movement tab's method when one is selected
--- (capped at the calibrated max step), otherwise pathfinds and walks.
+-- travel(target, opts) — uses the fast hop engine (MoveMode: hop/drag/instant)
+-- when active; plain Humanoid:MoveTo walking otherwise. No PathfindingService
+-- compute here: it delayed the first movement by many seconds on the big map.
 function StealRun.travel(target, opts)
 	opts = opts or {}
-	local arrive = opts.arrive or 5
 	if MoveMode.isActive() then
 		local ok, why = MoveMode.travel(target, opts)
 		if ok then return true, why end
 		if why ~= "fallback_walk" then return false, why end
-		-- fall through to walking (obstacle / snap-back twice)
+		-- only when hops are blocked / snapped out: walk the rest of the leg
 	end
 	local hrp, hum = charHRP(), charHum()
-	if not (hrp and hum) then return false, "no_character" end
-	local flatDist = Vector3.new(target.X - hrp.Position.X, 0, target.Z - hrp.Position.Z).Magnitude
-	if flatDist <= arrive then return true, "arrived" end
-	local maxTime = opts.maxTime or walkTimeout(flatDist, hum)
-
-	local okPath, waypoints = pcall(function()
-		local path = PathfindingService:CreatePath({
-			AgentRadius = 3,
-			AgentHeight = 5,
-			AgentCanJump = true,
-			WaypointSpacing = 10,
-		})
-		path:ComputeAsync(hrp.Position, target)
-		if path.Status ~= Enum.PathStatus.Success then return nil end
-		return path:GetWaypoints()
-	end)
-
-	if okPath and type(waypoints) == "table" and #waypoints >= 2 then
-		for i = 2, #waypoints do
-			if opts.stopWhen and opts.stopWhen() then return true, "stopped" end
-			local wp = waypoints[i]
-			if wp.Action == Enum.PathWaypointAction.Jump then
-				local h = charHum()
-				if h then pcall(function() h.Jump = true end) end
-			end
-			StealRun.walkTo(wp.Position, { arrive = 4, maxTime = maxTime, stopWhen = opts.stopWhen })
-			local h2 = charHRP()
-			if not h2 then return false, "no_character" end
-			if Vector3.new(target.X - h2.Position.X, 0, target.Z - h2.Position.Z).Magnitude <= arrive then
-				return true, "arrived"
-			end
-		end
+	local pass = {}
+	for k, v in pairs(opts) do pass[k] = v end
+	if hrp and not pass.maxTime then
+		local flatDist = Vector3.new(target.X - hrp.Position.X, 0, target.Z - hrp.Position.Z).Magnitude
+		pass.maxTime = walkTimeout(flatDist, hum)
 	end
-
-	return StealRun.walkTo(Vector3.new(target.X, (charHRP() and charHRP().Position.Y or target.Y), target.Z), {
-		arrive = arrive,
-		maxTime = maxTime,
-		stopWhen = opts.stopWhen,
-	})
+	return StealRun.walkTo(target, pass)
 end
 
 -- ============================================================
@@ -486,41 +463,37 @@ end
 -- ============================================================
 -- The full cycle
 -- ============================================================
-function StealRun._run(zoneChoice, log)
+function StealRun._run(choice, log)
+	local tStart = os.clock()
 	local packs = StealRun.scanAll()
-	log(("scan: %d pack(s) across all zones"):format(#packs))
+	log(("scan: %d pack(s) in %.1fs"):format(#packs, os.clock() - tStart))
 	for _, line in ipairs(PackDetector.ranking(5)) do log("  " .. line) end
 
-	local entry = StealRun.pick(packs, zoneChoice)
+	local entry = StealRun.pick(packs, choice)
 	if not entry then return "no_pack" end
 	StealRun.lastPick = entry
 	log(("target: %s | luck=%s | rarity=%s | stage=%s | %dm"):format(
 		tostring(entry.name), tostring(entry.luck), tostring(entry.rarity),
 		tostring(entry.stage or "?"), math.floor(entry.distance or 0)))
 
-	local base = BaseFinder.find(true)
-	if not base or not base.position then return "no_base" end
-	log(("base: %s (strategy=%s conf=%.2f) pos=%s"):format(
-		base.plot and base.plot.Name or "spawn_fallback", tostring(base.strategy),
-		base.confidence or 0, tostring(base.position)))
-
 	local grabbed, gwhy = false, "none"
 	for attempt = 1, 3 do
 		if attempt > 1 then
 			packs = StealRun.scanAll()
-			entry = StealRun.pick(packs, zoneChoice)
+			entry = StealRun.pick(packs, choice)
 			if not entry then return "no_pack" end
 			StealRun.lastPick = entry
 			log(("retry %d: target %s"):format(attempt, tostring(entry.name)))
 		end
+		local tGo = os.clock()
 		local okWalk, why = StealRun.travel(entry.position, {
 			arrive = 6,
 			stopWhen = function()
 				return entry.model == nil or entry.model.Parent == nil
 			end,
 		})
+		log(("travel to pack: %s in %.1fs"):format(tostring(why), os.clock() - tGo))
 		if not okWalk then
-			log("walk to pack failed: " .. tostring(why))
 			PackDetector.blacklist(entry.id, 8)
 		end
 		if entry.model and entry.model.Parent then
@@ -531,12 +504,20 @@ function StealRun._run(zoneChoice, log)
 		end
 	end
 	if not grabbed then return "grab_failed" end
-	log("grabbed (" .. tostring(gwhy) .. ") — walking home")
+	log("grabbed (" .. tostring(gwhy) .. ") — going home")
 
+	local base = BaseFinder.find(true)
+	if not base or not base.position then return "no_base" end
+	log(("base: %s (strategy=%s conf=%.2f)"):format(
+		base.plot and base.plot.Name or "spawn_fallback", tostring(base.strategy),
+		base.confidence or 0))
+
+	local tHome = os.clock()
 	local okHome, whyHome = StealRun.travel(base.position, {
 		arrive = 8,
 		stopWhen = function() return not isCarrying() end,
 	})
+	log(("travel home: %s in %.1fs"):format(tostring(whyHome), os.clock() - tHome))
 	local hrp = charHRP()
 	local distToBase = 9999
 	if hrp then
