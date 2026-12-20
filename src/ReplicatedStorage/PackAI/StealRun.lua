@@ -21,6 +21,7 @@ local Workspace = game:GetService("Workspace")
 local Config = require(script.Parent:WaitForChild("Config"))
 local PackDetector = require(script.Parent:WaitForChild("PackDetector"))
 local BaseFinder = require(script.Parent:WaitForChild("BaseFinder"))
+local MoveMode = require(script.Parent:WaitForChild("MoveMode"))
 
 local LP = Players.LocalPlayer
 
@@ -288,10 +289,17 @@ local function walkTimeout(dist, hum)
 	return math.clamp(dist / ws * 1.8 + 12, 15, 180)
 end
 
--- travel(target, opts) — pathfinds across the map's geometry, then walks.
+-- travel(target, opts) — uses the Movement tab's method when one is selected
+-- (capped at the calibrated max step), otherwise pathfinds and walks.
 function StealRun.travel(target, opts)
 	opts = opts or {}
 	local arrive = opts.arrive or 5
+	if MoveMode.isActive() then
+		local ok, why = MoveMode.travel(target, opts)
+		if ok then return true, why end
+		if why ~= "fallback_walk" then return false, why end
+		-- fall through to walking (obstacle / snap-back twice)
+	end
 	local hrp, hum = charHRP(), charHum()
 	if not (hrp and hum) then return false, "no_character" end
 	local flatDist = Vector3.new(target.X - hrp.Position.X, 0, target.Z - hrp.Position.Z).Magnitude

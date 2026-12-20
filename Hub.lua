@@ -89,7 +89,8 @@ local LOAD_ORDER = {
 	"LearningMemory",        -- Config
 	"BaseFinder",            -- Config (lazy: Mover, optional)
 	"PackDetector",          -- Config, LearningMemory, BaseFinder
-	"StealRun",              -- Config, PackDetector, BaseFinder
+	"MoveMode",              -- Config, PackDetector, BaseFinder
+	"StealRun",              -- Config, PackDetector, BaseFinder, MoveMode
 	"HubUI",                 -- no PackAI deps
 }
 
@@ -133,6 +134,7 @@ local PackAI = {
 	LearningMemory = Loaded.LearningMemory,
 	BaseFinder = Loaded.BaseFinder,
 	PackDetector = Loaded.PackDetector,
+	MoveMode = Loaded.MoveMode,
 	StealRun = Loaded.StealRun,
 	HubUI = Loaded.HubUI,
 }

@@ -124,7 +124,86 @@ function HubUI.show()
 		end,
 	})
 
-	out("ready — pick a pack and press Steal")
+	-- ------------------------------------------------------ Movement
+	local moveTab = window:CreateTab("Movement", 4483362458)
+	moveTab:CreateSection("Movement method")
+
+	local MODE_LABELS = { "walk (safe, default)", "drag", "hop", "instant" }
+	local LABEL_TO_MODE = {
+		["walk (safe, default)"] = "walk",
+		["drag"] = "drag",
+		["hop"] = "hop",
+		["instant"] = "instant",
+	}
+
+	moveTab:CreateParagraph({
+		Title = "Max studs = the limit it stays on",
+		Content = "Find Max Studs tests 16 → 2048 stud steps and keeps the biggest one the server does not snap back. drag / hop / instant never exceed that step; a snap during travel halves it and falls back to walking.",
+	})
+
+	moveTab:CreateDropdown({
+		Name = "Method",
+		Options = MODE_LABELS,
+		CurrentOption = { "walk (safe, default)" },
+		Flag = "MoveMode",
+		Callback = function(option)
+			local v = type(option) == "table" and option[1] or option
+			local m = LABEL_TO_MODE[tostring(v)] or "walk"
+			local P2 = engine()
+			if P2 and P2.MoveMode then
+				P2.MoveMode.setMode(m)
+				local extra = ""
+				if m ~= "walk" then
+					extra = P2.MoveMode.maxStuds and (" (max " .. tostring(P2.MoveMode.maxStuds) .. " studs)")
+						or " (not calibrated yet — calibrates on first use)"
+				end
+				out("movement mode: " .. m .. extra)
+			end
+		end,
+	})
+
+	moveTab:CreateButton({
+		Name = "📏 Find Max Studs (auto-calibrate)",
+		Callback = function()
+			local P2 = engine()
+			if not P2 or not P2.MoveMode then return end
+			if P2.MoveMode.calibrating then out("already calibrating") return end
+			if P2.StealRun and P2.StealRun.running then out("busy stealing — stop first") return end
+			task.spawn(function()
+				out("calibrating max safe step ...")
+				local ok, maxStuds = pcall(P2.MoveMode.calibrate, function(msg) out(msg) end)
+				if ok then
+					out("max safe step: " .. tostring(maxStuds) .. " studs")
+				else
+					out("calibrate error: " .. tostring(maxStuds))
+				end
+			end)
+		end,
+	})
+
+	moveTab:CreateButton({
+		Name = "🔁 Reset Calibration",
+		Callback = function()
+			local P2 = engine()
+			if P2 and P2.MoveMode then
+				P2.MoveMode.resetCalibration()
+				out("movement calibration reset")
+			end
+		end,
+	})
+
+	moveTab:CreateButton({
+		Name = "🖨 Print Movement State",
+		Callback = function()
+			local P2 = engine()
+			if P2 and P2.MoveMode then
+				out(("mode=%s maxStuds=%s snapBacks=%s"):format(
+					tostring(P2.MoveMode.mode), tostring(P2.MoveMode.maxStuds), tostring(P2.MoveMode.snapBacks)))
+			end
+		end,
+	})
+
+	out("ready — pick a pack and press Steal (Movement tab: methods + max studs)")
 end
 
 function HubUI.hide()
