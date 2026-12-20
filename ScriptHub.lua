@@ -1109,10 +1109,13 @@ local function startSpy()
 	local wrapper = function(self, ...)
 		local okM, method = pcall(getNCM)
 		if okM and (method == "FireServer" or method == "InvokeServer" or method == "Fire" or method == "Invoke") then
-			pcall(function()
-				local pack = { n = select("#", ...), ... }
-				spyRecord(self, method, pack)
-			end)
+			local pack = nil
+			local okPack = pcall(function(...)
+				pack = { n = select("#", ...), ... }
+			end, ...)
+			if okPack and pack then
+				pcall(spyRecord, self, method, pack)
+			end
 		end
 		return old(self, ...)
 	end
