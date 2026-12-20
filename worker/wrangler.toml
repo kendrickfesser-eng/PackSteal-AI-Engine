@@ -1,6 +1,7 @@
 name = "packsteal-ai-engine"
 main = "src/index.js"
 compatibility_date = "2025-10-01"
+compatibility_flags = ["nodejs_compat"]
 workers_dev = true
 
 [[durable_objects.bindings]]

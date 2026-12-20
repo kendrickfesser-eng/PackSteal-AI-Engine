@@ -14,6 +14,12 @@
 //
 // Optional shared secret: Worker var/secret AGENT_KEY. When set, every
 // request needs ?k=<key>, "x-agent-key: <key>" or "Authorization: Bearer <key>".
+//
+// Direct model chat (the in-game model picker): POST /game/llm streams a reply
+// from Claude through the Anthropic SDK. Needs the Worker secret
+// ANTHROPIC_API_KEY; without it, Agent mode (the FreeMilk chat) still works.
+
+import Anthropic from "@anthropic-ai/sdk";
 
 const DEFAULT_WAIT_MS = 20000;
 const MAX_WAIT_MS = 25000;
@@ -21,6 +27,33 @@ const MAX_EVENTS = 200;
 const MAX_OUTBOX = 100;
 const MAX_TASKS = 60;
 const ONLINE_WINDOW_MS = 8000;
+
+// Models the in-game console can pick from. "agent" is the FreeMilk chat (this
+// relay); the rest are called directly from here through the Anthropic API.
+const MODELS = [
+  { id: "agent", label: "Agent", note: "FreeMilk chat (this one)" },
+  { id: "claude-opus-5-5", label: "Opus 5.5", note: "Default, most capable" },
+  { id: "claude-sonnet-5-5", label: "Sonnet 5.5", note: "Fast and strong" },
+  { id: "claude-haiku-5-5", label: "Haiku 5.5", note: "Fastest" },
+  { id: "claude-fable-5-2", label: "Fable 5.2", note: "Top tier" },
+  { id: "claude-opus-5", label: "Opus 5", note: "Previous Opus" },
+  { id: "claude-sonnet-5", label: "Sonnet 5", note: "Previous Sonnet" },
+];
+
+const LLM_SYSTEM =
+  "You are the in-game chat assistant inside the player's Roblox game, reached through the delta-agent console in Delta. The console is a small window on a phone, so keep answers short and practical. If you mention running something, say what you expect.";
+
+const LLM_MAX_MESSAGES = 24;
+const LLM_MAX_CHARS = 16000;
+const LLM_MAX_REPLY_CHARS = 20000;
+
+function trimHistory(history) {
+  const trimmed = history.slice();
+  while (trimmed.length > LLM_MAX_MESSAGES) trimmed.shift();
+  while (trimmed.length > 2 && JSON.stringify(trimmed).length > LLM_MAX_CHARS) trimmed.shift();
+  while (trimmed.length > 0 && trimmed[0].role !== "user") trimmed.shift();
+  return trimmed;
+}
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -134,6 +167,7 @@ export class Room {
         events: Array.isArray(data.events) ? data.events : [],
         outbox: Array.isArray(data.outbox) ? data.outbox : [],
         tasks: data.tasks && typeof data.tasks === "object" ? data.tasks : {},
+        chats: data.chats && typeof data.chats === "object" ? data.chats : {},
         lastPoll: num(data.lastPoll, 0),
       };
     });
@@ -171,8 +205,11 @@ export class Room {
     const url = new URL(request.url);
     const path = url.pathname;
     try {
+      if (path === "/game/config") return this.gameConfig();
       if (path === "/game/poll") return this.gamePoll(url);
       if (path === "/game/say") return this.gameSay(request);
+      if (path === "/game/llm") return this.llmChat(request);
+      if (path === "/game/llm/reset") return this.llmReset(request);
       if (path === "/game/result") return this.gameResult(request);
       if (path === "/enqueue") return this.enqueue(request);
       if (path === "/events") return this.events(url);
@@ -202,6 +239,129 @@ export class Room {
     const entry = this.pushEvent({ kind: "user", text });
     this.persist();
     return json({ ok: true, seq: entry.seq });
+  }
+
+  gameConfig() {
+    return json({
+      models: MODELS,
+      llm: Boolean(this.env.ANTHROPIC_API_KEY),
+      seq: this.data.seq,
+    });
+  }
+
+  async llmChat(request) {
+    const body = await readJson(request);
+    const text = String((body && body.text) || "").trim().slice(0, 8000);
+    const modelId = String((body && body.model) || "claude-opus-5-5");
+    const model = MODELS.find((entry) => entry.id === modelId);
+    if (!text) return json({ ok: false, error: "empty_text" }, 400);
+    if (!model || model.id === "agent") return json({ ok: false, error: "bad_model" }, 400);
+
+    this.data.lastPoll = Date.now();
+    const replyId = "r" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const apiKey = String(this.env.ANTHROPIC_API_KEY || "");
+    if (!apiKey) {
+      this.pushOutbox({
+        type: "chat",
+        text: "(the worker has no ANTHROPIC_API_KEY yet - add it as a Worker secret, then send again. Agent mode still works.)",
+      });
+      this.persist();
+      return json({ ok: true, replyId, llm: false });
+    }
+
+    let history = Array.isArray(this.data.chats[modelId]) ? this.data.chats[modelId] : [];
+    history.push({ role: "user", content: text });
+    history = trimHistory(history);
+
+    this.pushOutbox({ type: "chat_start", id: replyId, label: model.label });
+    this.persist();
+
+    let streamed = "";
+    let pushed = 0;
+    let note = "";
+    let failed = null;
+    try {
+      const client = new Anthropic({ apiKey });
+      const stream = client.beta.messages.stream({
+        model: modelId,
+        max_tokens: 64000,
+        thinking: { type: "adaptive" },
+        system: LLM_SYSTEM,
+        messages: history,
+        betas: ["server-side-fallback-2026-07-01"],
+        fallbacks: "default",
+      });
+
+      let lastPush = 0;
+      for await (const event of stream) {
+        if (event.type === "content_block_delta" && event.delta.type === "text_delta") {
+          streamed += event.delta.text;
+          const now = Date.now();
+          if (now - lastPush >= 450) {
+            lastPush = now;
+            const chunk = streamed.slice(pushed);
+            pushed = streamed.length;
+            if (chunk) {
+              this.pushOutbox({ type: "chat_delta", id: replyId, text: chunk });
+              this.persist();
+            }
+          }
+        }
+      }
+
+      let final = null;
+      try {
+        final = await stream.finalMessage();
+      } catch (_) {
+        final = null;
+      }
+      if (final) {
+        const finalText = (Array.isArray(final.content) ? final.content : [])
+          .filter((block) => block && block.type === "text")
+          .map((block) => block.text || "")
+          .join("");
+        if (finalText && finalText !== streamed) streamed = finalText;
+        if (final.stop_reason === "refusal") {
+          const category = final.stop_details && final.stop_details.category;
+          note = "declined for safety" + (category ? " (" + category + ")" : "");
+        }
+      }
+    } catch (error) {
+      failed = error;
+    }
+
+    if (streamed.length > pushed) {
+      this.pushOutbox({ type: "chat_delta", id: replyId, text: streamed.slice(pushed) });
+      pushed = streamed.length;
+    }
+
+    if (failed) {
+      const message =
+        failed instanceof Anthropic.APIError
+          ? "API error " + failed.status + ": " + failed.message
+          : String((failed && failed.message) || failed);
+      if (!streamed) {
+        this.pushOutbox({ type: "chat_delta", id: replyId, text: "(error: " + message.slice(0, 300) + ")" });
+      }
+      this.pushOutbox({ type: "chat_end", id: replyId, ok: false, note: message.slice(0, 160) });
+    } else {
+      const reply = (streamed || "(no reply)").slice(0, LLM_MAX_REPLY_CHARS);
+      history.push({ role: "assistant", content: reply });
+      this.data.chats[modelId] = trimHistory(history);
+      this.pushOutbox({ type: "chat_end", id: replyId, ok: true, note });
+    }
+    this.persist();
+    return json({ ok: true, replyId, llm: true });
+  }
+
+  async llmReset(request) {
+    const body = await readJson(request);
+    const modelId = String((body && body.model) || "");
+    if (modelId && this.data.chats && typeof this.data.chats === "object") {
+      delete this.data.chats[modelId];
+    }
+    this.persist();
+    return json({ ok: true });
   }
 
   async gameResult(request) {

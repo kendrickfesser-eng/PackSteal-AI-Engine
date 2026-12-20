@@ -25,6 +25,21 @@ If the deploy says it cannot find the account (for example a token that can't
 list accounts), add `CLOUDFLARE_ACCOUNT_ID` as a second secret (copy it from
 Workers & Pages -> account menu -> Account ID) and run the workflow again.
 
+## Model picker (direct models)
+
+The in-game console's title button (**Agent ▼**) and `/model` open a model picker:
+
+- **Agent** - the FreeMilk chat (this relay, the MCP tools above).
+- **Opus 5.5 / Sonnet 5.5 / Haiku 5.5 / Fable 5.2 / Opus 5 / Sonnet 5** - the worker
+  asks Claude directly and streams the reply into the console. Needs the Worker
+  secret `ANTHROPIC_API_KEY` (Settings -> Variables and Secrets -> Add -> type
+  Secret, name `ANTHROPIC_API_KEY`). Without it Agent mode still works and the
+  direct models say so.
+
+Commands typed in the console: `/model` (picker), `/new` (new chat), `/scan`,
+`/look`, `/remotes` (list RemoteEvents / RemoteFunctions), `/test <lua>` (run code
+in the game).
+
 ## MCP tools
 
 | tool | what it does |
@@ -39,8 +54,13 @@ Workers & Pages -> account menu -> Account ID) and run the workflow again.
 ## Routes
 
 - `POST /mcp` — MCP JSON-RPC (Streamable HTTP, JSON responses)
-- `GET /game/poll?since=N` — console poll; returns `{seq, items[]}`
-- `POST /game/say` — `{"text":"..."}` from the console
+- `GET /game/config` — model list + whether `ANTHROPIC_API_KEY` is set
+- `GET /game/poll?since=N` — console poll; returns `{seq, items[]}` (`chat`,
+  `chat_start`, `chat_delta`, `chat_end`, `task`)
+- `POST /game/say` — `{"text":"..."}` from the console to the FreeMilk chat
+- `POST /game/llm` — `{"model":"claude-opus-5-5","text":"..."}`; streams a reply
+  from that Claude model into the console
+- `POST /game/llm/reset` — `{"model":"..."}`; clears that model's chat history
 - `POST /game/result` — `{"id","ok","output"}` from the console
 - `GET /status` — online flag + queue summary
 
