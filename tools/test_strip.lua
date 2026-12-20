@@ -167,6 +167,18 @@ else
 	print("FAIL OverflowCrack.lua: " .. tostring(ocErr))
 end
 
+local sh = io.open("ScriptHub.lua", "r")
+assert(sh, "missing ScriptHub.lua")
+local shSrc = sh:read("*a")
+sh:close()
+local shChunk, shErr = loadstring(shSrc, "ScriptHub.lua")
+if shChunk then
+	print("OK   ScriptHub.lua (parses raw)")
+else
+	failures = failures + 1
+	print("FAIL ScriptHub.lua: " .. tostring(shErr))
+end
+
 if failures > 0 then
 	print("\n" .. failures .. " failure(s)")
 	os.exit(1)
