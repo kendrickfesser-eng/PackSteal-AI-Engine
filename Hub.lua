@@ -9,10 +9,12 @@
     with tools/LuauStrip.lua before loadstring — verified by CI on every push.
 
     • Downloads the PackAI engine modules straight from GitHub raw.
-    • Opens a Rayfield control window — the AI only acts when you press a
-      command (Steal Best/Selected Pack, Return Home, Deliver at Base, ...).
+    • Opens a Rayfield window with ONE dropdown (pack / zone) and ONE button
+      (Steal) that walks to the best luck pack, steals it, walks home, places it.
+    • Movement is walking only (game's own Humanoid:MoveTo, game WalkSpeed) —
+      no teleports / CFrame writes, so no anti-cheat snap-back.
     • RightControl toggles the window.
-    • Console: _G.PackAI.AI:status() / :stop() / :resetLearning()
+    • Console: _G.PackAI.StealRun.start() / _G.PackAI.PackDetector.ranking(10)
 ]]
 
 print("[PackHub] Loader booting...")
@@ -80,27 +82,14 @@ _G.PACKAI_REQUIRE = function(name)
 	return m
 end
 
--- Load order = dependency order (every module only requires earlier ones)
+-- Load order = dependency order (every module only requires earlier ones).
+-- Lean set for the one-button steal flow.
 local LOAD_ORDER = {
 	"Config",                -- feature detection / tunables (no deps)
 	"LearningMemory",        -- Config
-	"PursuitMonitor",        -- Config
-	"TraversalAnalyzer",     -- Config, LearningMemory
-	"BaseFinder",            -- Config (lazy: Mover)
-	"Mover",                 -- Config, TraversalAnalyzer, LearningMemory
+	"BaseFinder",            -- Config (lazy: Mover, optional)
 	"PackDetector",          -- Config, LearningMemory, BaseFinder
-	"DeepScan",              -- Config, PackDetector
-	"VulnScan",              -- Config
-	"PerformanceEvaluator",  -- LearningMemory
-	"ObservationEngine",     -- Config, PackDetector, PursuitMonitor, BaseFinder
-	"RoutePlanner",          -- Config, TraversalAnalyzer, PursuitMonitor, LearningMemory
-	"NavigationController",  -- Config, TraversalAnalyzer, RoutePlanner, LearningMemory, Mover
-	"CarryingController",    -- Config, ObservationEngine, LearningMemory
-	"AcquisitionController", -- Config, PackDetector, CarryingController, LearningMemory, Mover
-	"DeliveryController",    -- Config, CarryingController, LearningMemory, Mover, BaseFinder
-	"RecoveryManager",       -- Config, ObservationEngine, CarryingController, NavigationController, LearningMemory
-	"DecisionEngine",        -- Config, PackDetector, LearningMemory, PursuitMonitor
-	"AIController",          -- everything above
+	"StealRun",              -- Config, PackDetector, BaseFinder
 	"HubUI",                 -- no PackAI deps
 }
 
@@ -140,36 +129,19 @@ end
 
 local Loaded = loaded
 local PackAI = {
-	AI = Loaded.AIController,
-	HubUI = Loaded.HubUI,
 	Config = Loaded.Config,
-	PackDetector = Loaded.PackDetector,
-	Observation = Loaded.ObservationEngine,
-	Decision = Loaded.DecisionEngine,
-	Navigation = Loaded.NavigationController,
-	RoutePlanner = Loaded.RoutePlanner,
-	Traversal = Loaded.TraversalAnalyzer,
-	Pursuit = Loaded.PursuitMonitor,
-	Carrying = Loaded.CarryingController,
-	Acquisition = Loaded.AcquisitionController,
-	Delivery = Loaded.DeliveryController,
-	Recovery = Loaded.RecoveryManager,
 	LearningMemory = Loaded.LearningMemory,
-	Performance = Loaded.PerformanceEvaluator,
 	BaseFinder = Loaded.BaseFinder,
-	Mover = Loaded.Mover,
-	DeepScan = Loaded.DeepScan,
-	VulnScan = Loaded.VulnScan,
+	PackDetector = Loaded.PackDetector,
+	StealRun = Loaded.StealRun,
+	HubUI = Loaded.HubUI,
 }
 _G.PackAI = PackAI
 
 -- ============================================================
--- 3. Start engine + hub UI
+-- 3. Window
 -- ============================================================
 PackAI.Config.probe()
-
--- The AI stays idle: every action runs from a button in the Rayfield window
--- (Steal / Return & Deliver / Learning / Diagnostics tabs).
 PackAI.HubUI.show()
 
 -- RightControl toggles the hub window
@@ -181,15 +153,5 @@ UIS.InputBegan:Connect(function(input, processed)
 	end
 end)
 
--- Lightweight status print every 15s
-task.spawn(function()
-	while true do
-		task.wait(15)
-		if PackAI.AI.enabled then
-			print("[PackHub] " .. PackAI.AI.status())
-		end
-	end
-end)
-
-print("[PackHub] ready — engine " .. PackAI.AI.state .. " | hub window shown (RightControl to toggle)")
-print("[PackHub] console: _G.PackAI.AI:status() / :stop() / :resetLearning()")
+print("[PackHub] ready — pick a pack and press Steal (RightControl toggles the window)")
+print("[PackHub] console: _G.PackAI.StealRun.start() / _G.PackAI.PackDetector.ranking(10)")
