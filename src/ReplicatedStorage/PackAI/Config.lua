@@ -105,8 +105,10 @@ function Config.probe()
 	Config.Capabilities.HasWriteFile = ok and (type(writefile) == "function")
 	ok = pcall(function() return (readfile :: any) end)
 	Config.Capabilities.HasReadFile = ok and (type(readfile) == "function")
-	ok = pcall(function() return (game:HttpGet :: any) end)
-	Config.Capabilities.HasHttp = ok
+	-- (game:HttpGet is added by executors: probe the member value directly —
+	-- a method reference `obj:Method` without a call is not valid Lua)
+	local okHttp, httpGetFn = pcall(function() return (game :: any).HttpGet end)
+	Config.Capabilities.HasHttp = okHttp and type(httpGetFn) == "function"
 
 	-- Remotes: probe every candidate, keep only verified instances
 	local caps = Config.Capabilities
