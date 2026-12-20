@@ -49,6 +49,14 @@ local function out(msg)
 	print("[PackHub] " .. tostring(msg))
 end
 
+local function notify(title, content, duration)
+	if Rayfield and Rayfield.Notify then
+		pcall(function()
+			Rayfield:Notify({ Title = tostring(title), Content = tostring(content), Duration = duration or 4 })
+		end)
+	end
+end
+
 local function loadRayfield()
 	for _, url in ipairs(RAYFIELD_URLS) do
 		local src = httpGet(url)
@@ -74,8 +82,10 @@ local function onSteal()
 	if selected ~= BEST_LABEL then choice = selected end
 	task.spawn(function()
 		out("Steal: " .. (choice and ("best pack in " .. choice) or "best pack (all zones)"))
+		notify("Steal", choice and ("Best pack in " .. choice) or "Scanning all zones ...", 3)
 		local ok, why = P.StealRun.start(choice, function(msg) out(msg) end)
 		out((ok and "done: " or "failed: ") .. tostring(why))
+		notify(ok and "Steal done" or "Steal failed", tostring(why), 5)
 	end)
 end
 
@@ -138,7 +148,7 @@ function HubUI.show()
 
 	moveTab:CreateParagraph({
 		Title = "Max studs = the limit it stays on",
-		Content = "Find Max Studs tests 16 → 2048 stud steps and keeps the biggest one the server does not snap back. drag / hop / instant never exceed that step; a snap during travel halves it and falls back to walking.",
+		Content = "Find Max Studs tests 16 → 2048 stud steps and keeps the biggest one the server does not snap back. drag / hop / instant never exceed that step (32 until calibrated); a snap during travel halves it and falls back to walking.",
 	})
 
 	moveTab:CreateDropdown({
@@ -155,9 +165,10 @@ function HubUI.show()
 				local extra = ""
 				if m ~= "walk" then
 					extra = P2.MoveMode.maxStuds and (" (max " .. tostring(P2.MoveMode.maxStuds) .. " studs)")
-						or " (not calibrated yet — calibrates on first use)"
+						or " (default 32 until calibrated)"
 				end
 				out("movement mode: " .. m .. extra)
+				notify("Movement method", m .. extra, 3)
 			end
 		end,
 	})
@@ -171,15 +182,47 @@ function HubUI.show()
 			if P2.StealRun and P2.StealRun.running then out("busy stealing — stop first") return end
 			task.spawn(function()
 				out("calibrating max safe step ...")
+				notify("Calibration", "Testing steps 16 → 2048 ...", 3)
 				local ok, maxStuds = pcall(P2.MoveMode.calibrate, function(msg) out(msg) end)
 				if ok then
 					out("max safe step: " .. tostring(maxStuds) .. " studs")
+					notify("Max studs", tostring(maxStuds) .. " studs — staying on that limit", 5)
 				else
 					out("calibrate error: " .. tostring(maxStuds))
+					notify("Calibration failed", tostring(maxStuds), 5)
 				end
 			end)
 		end,
 	})
+
+	moveTab:CreateSection("Test a method (one visible move)")
+	local function testMode(modeName)
+		local P2 = engine()
+		if not P2 or not P2.MoveMode then return end
+		if P2.StealRun and P2.StealRun.running then out("busy stealing — stop first") return end
+		task.spawn(function()
+			out("test " .. modeName .. " ...")
+			notify("Testing " .. modeName, "one move in the free direction", 2)
+			local called, ok, why = pcall(P2.MoveMode.test, modeName)
+			if not called then
+				out("test " .. modeName .. " error: " .. tostring(ok))
+				notify("Test " .. modeName, "error: " .. tostring(ok), 4)
+				return
+			end
+			if ok then
+				out("test " .. modeName .. ": moved (" .. tostring(why) .. ")")
+				notify("Test " .. modeName, "moved OK", 3)
+			else
+				out("test " .. modeName .. ": " .. tostring(why))
+				notify("Test " .. modeName, "did not move: " .. tostring(why), 4)
+			end
+		end)
+	end
+
+	moveTab:CreateButton({ Name = "▶ Test drag", Callback = function() testMode("drag") end })
+	moveTab:CreateButton({ Name = "▶ Test hop", Callback = function() testMode("hop") end })
+	moveTab:CreateButton({ Name = "▶ Test instant", Callback = function() testMode("instant") end })
+	moveTab:CreateButton({ Name = "▶ Test walk", Callback = function() testMode("walk") end })
 
 	moveTab:CreateButton({
 		Name = "🔁 Reset Calibration",

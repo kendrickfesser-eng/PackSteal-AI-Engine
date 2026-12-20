@@ -211,8 +211,9 @@ function MoveMode.travel(target, opts)
 	if MoveMode.mode == "walk" then return false, "fallback_walk" end
 
 	if not MoveMode.maxStuds then
-		local ok, err = pcall(MoveMode.calibrate, function(msg) print("[MoveMode] " .. tostring(msg)) end)
-		if not ok or not MoveMode.maxStuds then return false, "fallback_walk" end
+		-- Not calibrated yet: use a safe default step instead of blocking the
+		-- journey with a long calibration (press Find Max Studs in the tab).
+		MoveMode.defaultUsed = true
 	end
 
 	local hrp = charHRP()
@@ -221,7 +222,7 @@ function MoveMode.travel(target, opts)
 
 	local t0 = os.clock()
 	local timeout = opts.maxTime or math.clamp(flatDistTo(hrp.Position, target) / 20 + 10, 10, 120)
-	local step = math.max(8, MoveMode.maxStuds)
+	local step = math.max(8, MoveMode.maxStuds or 32)
 	local fails = 0
 	local interpolate = (MoveMode.mode == "drag")
 
@@ -257,7 +258,7 @@ function MoveMode.travel(target, opts)
 			-- went there, got pulled back: snap-back -> stay lower
 			MoveMode.snapBacks = MoveMode.snapBacks + 1
 			step = math.max(8, math.floor(step * 0.5))
-			MoveMode.maxStuds = math.min(MoveMode.maxStuds, step)
+			MoveMode.maxStuds = math.min(MoveMode.maxStuds or step, step)
 			fails = fails + 1
 			if fails >= 2 then
 				return false, "fallback_walk"
@@ -277,6 +278,45 @@ function MoveMode.resetCalibration()
 	MoveMode.maxStuds = nil
 	MoveMode.lastCalibration = nil
 	MoveMode.snapBacks = 0
+end
+
+-- Movement-tab test buttons: do one visible test move with `mode` and report
+-- what really happened (arrived / snap / blocked). No guessing.
+function MoveMode.test(mode)
+	if not VALID_MODES[mode] then return false, "bad_mode" end
+	local hrp = charHRP()
+	if not hrp then return false, "no_character" end
+	local dir = freeDirection(hrp)
+	local dist
+	if mode == "walk" then
+		dist = 24
+	else
+		dist = math.min(MoveMode.maxStuds or 32, 64)
+	end
+	local target = hrp.Position + dir * dist
+
+	if mode == "walk" then
+		local hum = charHum()
+		if not hum then return false, "no_character" end
+		local before = hrp.Position
+		pcall(function() hum:MoveTo(MoveMode.ground(target)) end)
+		local t0 = os.clock()
+		while os.clock() - t0 < 2.0 do
+			task.wait(0.1)
+			local r = charHRP()
+			if not r then return false, "no_character" end
+			if (r.Position - before).Magnitude >= dist * 0.6 then return true, "arrived" end
+		end
+		return false, "did_not_move"
+	end
+
+	local prev = MoveMode.mode
+	MoveMode.mode = mode
+	local ok, why = MoveMode.travel(target, { arrive = 4, maxTime = 6 })
+	MoveMode.mode = prev
+	if ok then return true, why end
+	if why == "fallback_walk" then return false, "snap_or_blocked" end
+	return false, why
 end
 
 return MoveMode

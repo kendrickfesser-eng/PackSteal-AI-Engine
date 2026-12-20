@@ -184,7 +184,10 @@ local function ownershipScore(plot, myId, myName, myDisplay)
 	end
 
 	local ok = pcall(function()
+		local checked = 0
 		for _, d in ipairs(plot:GetDescendants()) do
+			checked = checked + 1
+			if checked % 400 == 0 then task.wait() end
 			if d.Parent then
 				inspectDescendant(d, myId, myName, myDisplay, bump)
 			end
@@ -315,23 +318,31 @@ end
 -- is this plot mine? (public, used by scanners to skip own packs)
 function BaseFinder.isOwn(inst)
 	if not inst then return false end
+	-- Fast path: the resolved own plot is cached, so just check ancestry.
+	local cached = BaseFinder.cache
+	if cached == nil then
+		local okf = pcall(function() BaseFinder.find() end)
+		cached = okf and BaseFinder.cache or nil
+	end
+	if cached and cached.plot then
+		local cur = inst
+		local depth = 0
+		while cur and cur ~= Workspace and depth < 12 do
+			if cur == cached.plot then return true end
+			cur = cur.Parent
+			depth = depth + 1
+		end
+	end
 	local myId, myName, myDisplay = myIdentities()
 	local cur = inst
-	while cur and cur ~= Workspace do
+	local depth = 0
+	while cur and cur ~= Workspace and depth < 12 do
 		if lower(cur.Name):find("plot", 1, true) or cur:GetAttribute("SlotIndex") ~= nil then
 			local conf = ownershipScore(cur, myId, myName, myDisplay)
 			if conf >= ACCEPT_CONFIDENCE then return true end
 		end
 		cur = cur.Parent
-	end
-	-- also true for anything sitting on the resolved own plot
-	local cached = BaseFinder.cache
-	if cached and cached.plot then
-		local cur2 = inst
-		while cur2 and cur2 ~= Workspace do
-			if cur2 == cached.plot then return true end
-			cur2 = cur2.Parent
-		end
+		depth = depth + 1
 	end
 	return false
 end

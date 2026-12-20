@@ -254,7 +254,10 @@ local function sweep(deep)
 	local packsRoot = gameFolder and gameFolder:FindFirstChild("Packs")
 	if packsRoot then
 		pcall(function()
+			local n = 0
 			for _, d in ipairs(packsRoot:GetDescendants()) do
+				n = n + 1
+				if n % 500 == 0 then task.wait() end
 				if d:IsA("Model") or d:IsA("BasePart") then
 					if d:GetAttribute("PackId") ~= nil or stealPromptOf(d) then consider(d) end
 				end
@@ -268,13 +271,18 @@ local function sweep(deep)
 			for _, d in ipairs(Workspace:GetDescendants()) do
 				count += 1
 				if count > Config.TUNABLES.DeepScanLimit then break end
+				if count % 1500 == 0 then task.wait() end
 				if (d:IsA("Model") or d:IsA("BasePart")) and d:GetAttribute("PackId") ~= nil then
 					consider(d)
 				end
 			end
 		end)
 		pcall(function()
+			local count = 0
 			for _, d in ipairs(Workspace:GetDescendants()) do
+				count += 1
+				if count > Config.TUNABLES.DeepScanLimit then break end
+				if count % 1500 == 0 then task.wait() end
 				if d:IsA("ProximityPrompt") then
 					local text = (tostring(d.ActionText or "") .. " " .. tostring(d.ObjectText or "") .. " " .. d.Name):lower()
 					if text:find("steal", 1, true) or text:find("grab", 1, true) then
@@ -293,7 +301,10 @@ local function sweep(deep)
 		local plots = Workspace:FindFirstChild("Plots")
 		if plots then
 			pcall(function()
+				local pi = 0
 				for _, plot in ipairs(plots:GetChildren()) do
+					pi += 1
+					if pi % 3 == 0 then task.wait() end
 					for _, d in ipairs(plot:GetDescendants()) do
 						if d:IsA("Model") and d:GetAttribute("PackId") ~= nil then consider(d) end
 					end

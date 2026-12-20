@@ -134,6 +134,8 @@ end
 -- ============================================================
 -- Scanning every zone
 -- ============================================================
+-- Fire every zone's stream request in parallel (each call yields, so running
+-- them one-by-one made pressing Steal look frozen). One short wait at the end.
 local function requestAllZones()
 	if not Config.Capabilities.HasStreamReq then return 0 end
 	local positions = {}
@@ -155,16 +157,23 @@ local function requestAllZones()
 		end
 	end)
 	for _, pos in ipairs(positions) do
-		pcall(function() Workspace:RequestStreamAroundAsync(pos, 1) end)
+		task.spawn(function()
+			pcall(function() Workspace:RequestStreamAroundAsync(pos, 1) end)
+		end)
 	end
-	if #positions > 0 then task.wait(0.5) end
+	if #positions > 0 then task.wait(0.8) end
 	return #positions
 end
 
--- scanAll() -> entries sorted by luck (best first), zones streamed
+-- scanAll() -> entries sorted by luck (best first). Fast tag + Game.Packs scan
+-- first (no deep Workspace walk, which froze the client); the deep walk only
+-- runs if the fast scan found nothing.
 function StealRun.scanAll()
 	local streamed = requestAllZones()
-	local entries = PackDetector.scan(true, true)
+	local entries = PackDetector.scan(true, false)
+	if #entries == 0 then
+		entries = PackDetector.scan(true, true)
+	end
 	return entries, streamed
 end
 
