@@ -1,0 +1,145 @@
+--[[
+    ANIME PACK HUB — one-file loader (engine + PRESETS hub UI)
+    ============================================================
+    Execute with:
+      loadstring(game:HttpGet("https://raw.githubusercontent.com/kendrickfesser-eng/PackSteal-AI-Engine/main/Hub.lua"))()
+
+    What it does:
+      • Downloads the PackAI engine modules straight from the GitHub repo
+        (raw.githubusercontent.com), so the loader stays small and always
+        runs the latest committed code.
+      • Wires them together with a require shim (no Roblox instances needed).
+      • Starts the AI engine (observe → decide → acquire → return → deliver)
+        and shows the cosmetic PRESETS-style hub window.
+      • RightControl toggles the hub window.
+      • Everything is exposed as _G.PackAI for the console:
+        _G.PackAI.AI:status() / :stop() / :resetLearning()
+]]
+
+print("[PackHub] Loader booting...")
+
+if not game:IsLoaded() then game.Loaded:Wait() end
+task.wait(0.25)
+
+-- ============================================================
+-- 0. HTTP (multiple executor fallbacks)
+-- ============================================================
+local function httpGet(url: string): string?
+	if type(request) == "function" then
+		local ok, res = pcall(request, { Url = url, Method = "GET" })
+		if ok and type(res) == "table" and res.Body and #res.Body > 50 then return res.Body end
+	end
+	if syn and syn.request then
+		local ok, res = pcall(syn.request, { Url = url, Method = "GET" })
+		if ok and type(res) == "table" and res.Body and #res.Body > 50 then return res.Body end
+	end
+	if http and http.request then
+		local ok, res = pcall(http.request, { Url = url, Method = "GET" })
+		if ok and type(res) == "table" and res.Body and #res.Body > 50 then return res.Body end
+	end
+	if game and game.HttpGet then
+		local ok, body = pcall(function() return game:HttpGet(url, true) end)
+		if ok and type(body) == "string" and #body > 50 then return body end
+	end
+	return nil
+end
+
+local BASE = "https://raw.githubusercontent.com/kendrickfesser-eng/PackSteal-AI-Engine/main/src/ReplicatedStorage/PackAI/"
+
+-- ============================================================
+-- 1. Module system: fetch sources, rewrite requires, loadstring
+-- ============================================================
+local loaded: {[string]: any} = {}
+
+_G.PACKAI_REQUIRE = function(name: string)
+	local m = loaded[name]
+	if not m then error("[PackHub] module not loaded yet: " .. tostring(name), 2) end
+	return m
+end
+
+-- Load order = dependency order (every module only requires ones before it)
+local LOAD_ORDER = {
+	"Config",            -- feature detection / tunables (no deps)
+	"LearningMemory",    -- Config
+	"PursuitMonitor",    -- Config
+	"PackDetector",      -- Config, LearningMemory
+	"TraversalAnalyzer", -- Config, LearningMemory
+	"PerformanceEvaluator", -- LearningMemory
+	"ObservationEngine", -- Config, PackDetector, PursuitMonitor
+	"RoutePlanner",      -- Config, TraversalAnalyzer, PursuitMonitor, LearningMemory
+	"NavigationController", -- Config, TraversalAnalyzer, RoutePlanner, LearningMemory
+	"CarryingController", -- Config, ObservationEngine, LearningMemory
+	"AcquisitionController", -- Config, PackDetector, CarryingController, LearningMemory
+	"DeliveryController", -- Config, CarryingController, LearningMemory
+	"RecoveryManager",   -- Config, ObservationEngine, CarryingController, NavigationController, LearningMemory
+	"DecisionEngine",    -- Config, PackDetector, LearningMemory, PursuitMonitor
+	"AIController",      -- everything above
+	"HubUI",             -- no PackAI deps
+}
+
+local function loadOne(name: string): boolean
+	local src = httpGet(BASE .. name .. ".lua")
+	if not src then
+		warn("[PackHub] could not download module: " .. name)
+		return false
+	end
+	-- rewrite the repo's `require(script.Parent:WaitForChild("X"))` pattern
+	src = src:gsub('require%(script%.Parent:WaitForChild%("([%w]+)"%)%)', '_G.PACKAI_REQUIRE("%1")')
+	local fn, err = loadstring(src, name)
+	if not fn then
+		warn("[PackHub] syntax error in module " .. name .. ": " .. tostring(err))
+		return false
+	end
+	local ok, res = pcall(fn)
+	if not ok then
+		warn("[PackHub] runtime error loading module " .. name .. ": " .. tostring(res))
+		return false
+	end
+	loaded[name] = res
+	return true
+end
+
+for _, name in ipairs(LOAD_ORDER) do
+	if not loadOne(name) then
+		warn("[PackHub] aborting — dependency " .. name .. " failed to load")
+		return
+	end
+end
+
+local PackAI = loaded
+_G.PackAI = PackAI
+
+-- ============================================================
+-- 2. Start engine + hub UI
+-- ============================================================
+local Config = PackAI.Config
+Config.probe()
+
+-- Session-only learning by default in-game (no writefile assumption);
+-- flip PersistLearning to true to save memory between sessions.
+-- Config.TUNABLES.PersistLearning = true
+
+PackAI.AI:start()
+PackAI.HubUI.show()
+
+-- RightControl toggles the hub window
+local UIS = game:GetService("UserInputService")
+UIS.InputBegan:Connect(function(input, processed)
+	if processed then return end
+	if input.KeyCode == Enum.KeyCode.RightControl then
+		PackAI.HubUI.toggle()
+	end
+end)
+
+-- Lightweight status print every 15s
+task.spawn(function()
+	while true do
+		task.wait(15)
+		if PackAI.AI.enabled then
+			print("[PackHub] " .. PackAI.AI.status())
+		end
+	end
+end)
+
+print("[PackHub] ready — engine " .. PackAI.AI.state .. " | hub window shown (RightControl to toggle)")
+print("[PackHub] console: _G.PackAI.AI:status() / :stop() / :resetLearning()")
