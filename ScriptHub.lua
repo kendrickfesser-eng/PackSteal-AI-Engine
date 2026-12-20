@@ -6,7 +6,7 @@
 	Run:
 	  loadstring(game:HttpGet("https://raw.githubusercontent.com/kendrickfesser-eng/PackSteal-AI-Engine/main/ScriptHub.lua"))()
 
-	Inside (one tab — the scanner):
+	Inside — SCANNER tab:
 	  • DataModel walk + getinstances() memory sweep → every RemoteEvent,
 	    RemoteFunction, UnreliableRemoteEvent, BindableEvent, BindableFunction
 	  • Bypass probe: executor API (hookmetamethod, sethiddenproperty,
@@ -19,6 +19,11 @@
 	    bubble brings the window back when minimized. RightControl toggles.
 
 	Console: _G.VPZ.show() / hide() / toggle() / rescan() / copy() / report()
+
+	SEND tab:
+	  • Tickable sections to copy back — SUMMARY, BYPASS, REMOTES,
+	    INTERACTIONS, CHECKS + HOT — each with its own COPY, plus
+	    COPY SELECTED for one packed report.
 ]]
 
 -- ============================================================
@@ -52,6 +57,10 @@ local LIST_Y = TOP_H + TABS_H + STATS_H + 4      -- 120
 local CONSOLE_Y = BASE_H - FOOT - CONSOLE_H      -- 332
 local LIST_H = CONSOLE_Y - LIST_Y - 6            -- 206
 local CARD_W = 400
+local SEND_Y = TOP_H + 2
+local SEND_H = CONSOLE_Y - SEND_Y - 4
+local SEND_BAR_H = 48
+local SEND_LIST_H = SEND_H - SEND_BAR_H - 4
 
 -- ============================================================
 -- 2. ENVIRONMENT — executor-safe helpers
@@ -876,7 +885,10 @@ end
 -- ============================================================
 -- 5. HUB — window, scanner tab, console, copy, input
 -- ============================================================
-local ui = {}
+local ui = {
+	tab = "scanner",
+	sendPick = { summary = true, bypass = true, remotes = true, interactions = true, checks = true },
+}
 local connections = {}
 local scanning = false
 local api = nil
@@ -889,6 +901,9 @@ local openSheet
 local closeSheet
 local toggleSpy
 local loadOffer
+local setTab
+local renderSend
+local refreshSendBar
 
 local function track(conn)
 	connections[#connections + 1] = conn
@@ -1419,7 +1434,7 @@ local function rebuildList()
 		end
 	end
 
-	ui.emptyLabel.Visible = count == 0
+	ui.emptyLabel.Visible = count == 0 and ui.tab ~= "send"
 	if count == 0 then
 		if scanning then
 			ui.emptyLabel.Text = "Scanning…"
@@ -1441,6 +1456,10 @@ local function refreshAll()
 	updateStats()
 	updateChips()
 	rebuildList()
+	if ui.tab == "send" then
+		renderSend()
+		refreshSendBar()
+	end
 end
 
 local refreshQueued = false
@@ -1635,6 +1654,372 @@ loadOffer = function()
 	if ui.statTime then ui.statTime.Text = "saved" end
 end
 
+-- ---- send tab: what to send back -------------------------------------------
+local SEND_KEYS = { "summary", "bypass", "remotes", "interactions", "checks" }
+
+local function getSendSection(key)
+	local scan = ui.scan
+	if not scan then return nil end
+
+	if key == "summary" then
+		return {
+			key = key,
+			title = "SUMMARY",
+			why = "Place, job, executor, identity and scan counts — the header for the whole pack.",
+			preview = ("place %s · %d remotes · %d bypass · %d prompts"):format(
+				tostring(scan.savedPlace or game.PlaceId), #scan.remotes, countGood(scan), #scan.prompts),
+			lines = {
+				"=== VPZ HUB SEND · SUMMARY ===",
+				("place=%s  job=%s  time=%s"):format(tostring(game.PlaceId), tostring(game.JobId), os.date("%Y-%m-%d %H:%M:%S")),
+				("executor=%s  identity=%s"):format(tostring(scan.executor or "?"), tostring(scan.identity ~= nil and scan.identity or "?")),
+				("instances=%d  remotes=%d  prompts=%d  clickers=%d  touches=%d  bypass_on=%d  scan=%s"):format(
+					(scan.nodes or 0) + (scan.extraNodes or 0), #scan.remotes, #scan.prompts, #scan.clickers,
+					scan.touches or 0, countGood(scan), fmtSec(scan.elapsed or 0)),
+			},
+		}
+	end
+
+	if key == "bypass" then
+		local lines = {}
+		lines[#lines + 1] = ("=== VPZ HUB SEND · BYPASS (%d) ==="):format(#scan.bypass)
+		local names = {}
+		for _, f in ipairs(scan.bypass) do
+			local mark = "+"
+			if f.state == "off" then
+				mark = "-"
+			elseif f.state == "info" then
+				mark = "~"
+			end
+			lines[#lines + 1] = ("%s %s | %s"):format(mark, f.title, f.detail)
+			if f.state == "on" and #names < 6 then names[#names + 1] = f.title end
+		end
+		return {
+			key = key,
+			title = "BYPASS",
+			why = "Bypass methods found: executor API, game metatable, listeners, prompts, hot names.",
+			preview = #names > 0 and ("on: " .. table.concat(names, ", ")) or "nothing flagged as on",
+			lines = lines,
+		}
+	end
+
+	if key == "remotes" then
+		local lines = {}
+		lines[#lines + 1] = ("=== VPZ HUB SEND · REMOTES (%d) ==="):format(#scan.remotes)
+		local hotCount, listenerCount, outsideCount = 0, 0, 0
+		for i, r in ipairs(scan.remotes) do
+			if r.hot then hotCount = hotCount + 1 end
+			if (r.listeners or 0) > 0 then listenerCount = listenerCount + 1 end
+			if r.outside then outsideCount = outsideCount + 1 end
+			if i <= 400 then
+				local flags = {}
+				if r.new then flags[#flags + 1] = "NEW" end
+				if r.saved then flags[#flags + 1] = "SAVED" end
+				if r.outside then flags[#flags + 1] = "OUTSIDE" end
+				if r.hot then flags[#flags + 1] = "HOT:" .. tostring(r.hotWord or "?") end
+				if r.listeners then flags[#flags + 1] = "listeners=" .. tostring(r.listeners) end
+				lines[#lines + 1] = ("[%s] %s | parent=%s | %s"):format(
+					r.class, r.path, tostring(r.parentClass or "nil"), #flags > 0 and table.concat(flags, " ") or "-")
+			end
+		end
+		if #scan.remotes > 400 then
+			lines[#lines + 1] = ("... +%d more"):format(#scan.remotes - 400)
+		end
+		return {
+			key = key,
+			title = "REMOTES",
+			why = "Every RemoteEvent / RemoteFunction / Unreliable / Bindable with path, parent, listeners and flags.",
+			preview = ("%d hot · %d with listeners · %d outside the tree"):format(hotCount, listenerCount, outsideCount),
+			lines = lines,
+		}
+	end
+
+	if key == "interactions" then
+		local lines = {}
+		lines[#lines + 1] = ("=== VPZ HUB SEND · INTERACTIONS · prompts=%d clickers=%d touches=%d ==="):format(
+			#scan.prompts, #scan.clickers, scan.touches or 0)
+		for i, p in ipairs(scan.prompts) do
+			if i > 60 then
+				lines[#lines + 1] = ("... +%d more prompts"):format(#scan.prompts - 60)
+				break
+			end
+			lines[#lines + 1] = ("[prompt] %s | %s / %s | hold=%s dist=%s enabled=%s"):format(
+				p.path, p.action, p.object, tostring(p.hold), tostring(p.dist), tostring(p.enabled))
+		end
+		for i, c in ipairs(scan.clickers) do
+			if i > 30 then
+				lines[#lines + 1] = ("... +%d more clickers"):format(#scan.clickers - 30)
+				break
+			end
+			lines[#lines + 1] = ("[click] %s | dist=%s"):format(c.path, tostring(c.dist))
+		end
+		return {
+			key = key,
+			title = "INTERACTIONS",
+			why = "Proximity prompts, click detectors and touch transmitters — the interaction bypass surface.",
+			preview = ("%d prompts · %d clickers · %s touches"):format(#scan.prompts, #scan.clickers, fmt(scan.touches or 0)),
+			lines = lines,
+		}
+	end
+
+	if key == "checks" then
+		local lines = {}
+		lines[#lines + 1] = ("=== VPZ HUB SEND · CHECK SCRIPTS (%d) ==="):format(#scan.checkScripts)
+		for i, s in ipairs(scan.checkScripts) do
+			if i > 40 then
+				lines[#lines + 1] = ("... +%d more"):format(#scan.checkScripts - 40)
+				break
+			end
+			lines[#lines + 1] = ("[check] %s"):format(s.path)
+		end
+		lines[#lines + 1] = ""
+		lines[#lines + 1] = ("=== VPZ HUB SEND · HOT REMOTES (%d) ==="):format(scan.hotCount or 0)
+		local listed = 0
+		for _, r in ipairs(scan.remotes) do
+			if r.hot then
+				listed = listed + 1
+				if listed > 60 then break end
+				lines[#lines + 1] = ("[hot] %s | %s | %s"):format(r.class, r.path, tostring(r.hotWord or "?"))
+			end
+		end
+		return {
+			key = key,
+			title = "CHECKS + HOT",
+			why = "Scripts named like anti-cheat checks, plus every remote named give / kick / admin / key …",
+			preview = ("%d check scripts · %d hot remotes"):format(#scan.checkScripts, scan.hotCount or 0),
+			lines = lines,
+		}
+	end
+
+	return nil
+end
+
+local function copySendSection(key)
+	local section = getSendSection(key)
+	if not section then return end
+	local text = table.concat(section.lines, "\n")
+	if copyText(text) then
+		log(("section copied · %s · %s chars"):format(section.title, fmt(#text)), "green")
+	else
+		log("clipboard failed", "red")
+		print(text)
+	end
+end
+
+local function copySendSelected()
+	local scan = ui.scan
+	if not scan then
+		log("send pack · no scan yet", "amber")
+		return
+	end
+	local out = {}
+	local picked = 0
+	for _, key in ipairs(SEND_KEYS) do
+		if ui.sendPick[key] ~= false then
+			local section = getSendSection(key)
+			if section then
+				picked = picked + 1
+				for _, line in ipairs(section.lines) do
+					out[#out + 1] = line
+				end
+				out[#out + 1] = ""
+			end
+		end
+	end
+	if picked == 0 then
+		log("send pack · nothing ticked — tap a section first", "amber")
+		return
+	end
+	out[#out + 1] = "=== END VPZ SEND PACK ==="
+	local text = table.concat(out, "\n")
+	if copyText(text) then
+		log(("send pack copied · %d section%s · %s chars"):format(picked, picked == 1 and "" or "s", fmt(#text)), "green")
+	else
+		log("clipboard failed", "red")
+		print(text)
+	end
+	if ui.sendCopyAll then
+		ui.sendCopyAll.Text = "COPIED"
+		task.delay(1.4, function()
+			if ui.sendCopyAll then ui.sendCopyAll.Text = "COPY SELECTED" end
+		end)
+	end
+end
+
+refreshSendBar = function()
+	if not ui.sendLabel then return end
+	local picked = 0
+	for _, key in ipairs(SEND_KEYS) do
+		if ui.sendPick[key] ~= false then picked = picked + 1 end
+	end
+	ui.sendLabel.Text = ("%d of %d sections ticked"):format(picked, #SEND_KEYS)
+end
+
+local function addSendCard(section, order)
+	local key = section.key
+	local card = new("TextButton", {
+		Parent = ui.sendList, Name = "SendCard", LayoutOrder = order,
+		Size = UDim2.fromOffset(CARD_W, 68),
+		BackgroundTransparency = 0, BorderSizePixel = 0,
+		BackgroundColor3 = COLOR.surface,
+		AutoButtonColor = false, Text = "",
+	})
+	corner(card, 8)
+	stroke(card, COLOR.line, 1)
+
+	local box = new("TextLabel", {
+		Parent = card,
+		Position = UDim2.fromOffset(10, 10),
+		Size = UDim2.fromOffset(18, 18),
+		BackgroundTransparency = 0, BorderSizePixel = 0,
+		BackgroundColor3 = COLOR.surface,
+		Font = Enum.Font.GothamBold, TextSize = 12, Text = "",
+		TextColor3 = COLOR.bg,
+	})
+	corner(box, 5)
+	local boxStroke = stroke(box, COLOR.line, 1)
+
+	local title = new("TextLabel", {
+		Parent = card, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(36, 6),
+		Size = UDim2.fromOffset(CARD_W - 36 - 84, 17),
+		Font = Enum.Font.GothamSemibold, TextSize = 13,
+		Text = section.title, TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = COLOR.text,
+	})
+
+	local copyBtn = new("TextButton", {
+		Parent = card,
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -8, 0, 6),
+		Size = UDim2.fromOffset(64, 24),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.raised,
+		Font = Enum.Font.GothamSemibold, TextSize = 9, Text = "COPY",
+		TextColor3 = COLOR.cyan,
+	})
+	corner(copyBtn, 6)
+	stroke(copyBtn, COLOR.line, 1)
+
+	local why = new("TextLabel", {
+		Parent = card, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(36, 27),
+		Size = UDim2.fromOffset(CARD_W - 36 - 12, 14),
+		Font = Enum.Font.Gotham, TextSize = 11,
+		Text = section.why, TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = COLOR.muted,
+	})
+
+	local preview = new("TextLabel", {
+		Parent = card, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(36, 45),
+		Size = UDim2.fromOffset(CARD_W - 36 - 12, 13),
+		Font = Enum.Font.Code, TextSize = 9,
+		Text = tostring(section.preview or ""), TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = COLOR.dim,
+	})
+
+	local function refreshCard()
+		local on = ui.sendPick[key] ~= false
+		if on then
+			box.BackgroundColor3 = COLOR.cyan
+			box.Text = "✓"
+			boxStroke.Color = COLOR.cyan
+		else
+			box.BackgroundColor3 = COLOR.surface
+			box.Text = ""
+			boxStroke.Color = COLOR.line
+		end
+	end
+
+	copyBtn.Activated:Connect(function()
+		copySendSection(key)
+		copyBtn.Text = "COPIED"
+		task.delay(1.2, function()
+			if copyBtn.Parent ~= nil then copyBtn.Text = "COPY" end
+		end)
+	end)
+	card.Activated:Connect(function()
+		local wasOn = ui.sendPick[key] ~= false
+		ui.sendPick[key] = not wasOn
+		refreshCard()
+		refreshSendBar()
+	end)
+	card.MouseEnter:Connect(function() card.BackgroundColor3 = COLOR.raised end)
+	card.MouseLeave:Connect(function() card.BackgroundColor3 = COLOR.surface end)
+
+	refreshCard()
+	return card
+end
+
+renderSend = function()
+	if not ui.sendList then return end
+	for _, child in ipairs(ui.sendList:GetChildren()) do
+		if child.Name == "SendCard" then child:Destroy() end
+	end
+	local order = 0
+	local function header(text, size, height, color, mono)
+		order = order + 1
+		return new("TextLabel", {
+			Parent = ui.sendList, Name = "SendCard", LayoutOrder = order,
+			Size = UDim2.fromOffset(CARD_W, height),
+			BackgroundTransparency = 1,
+			Font = mono and Enum.Font.Code or Enum.Font.GothamSemibold,
+			TextSize = size, Text = text,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			TextColor3 = color,
+		})
+	end
+	header("WHAT TO SEND", 15, 20, COLOR.text, false)
+	header("tap a section to tick it · COPY copies that section · COPY SELECTED sends the ticked ones", 10, 14, COLOR.muted, true)
+
+	local scan = ui.scan
+	if not scan then
+		if ui.offer then
+			header("Saved scan is offered on SCANNER — load it or press RESCAN first.", 12, 18, COLOR.amber, false)
+		else
+			header("No scan yet — open SCANNER and press RESCAN.", 12, 18, COLOR.amber, false)
+		end
+	else
+		for _, key in ipairs(SEND_KEYS) do
+			local section = getSendSection(key)
+			if section then
+				order = order + 1
+				addSendCard(section, order)
+			end
+		end
+	end
+
+	ui.sendList.CanvasPosition = Vector2.new(0, 0)
+	if ui.updateSendCanvas then task.defer(ui.updateSendCanvas) end
+	refreshSendBar()
+end
+
+setTab = function(tab)
+	ui.tab = tab
+	local isSend = tab == "send"
+	for key, wrap in pairs(ui.tabs or {}) do
+		local on = key == tab
+		wrap.btn.BackgroundTransparency = on and 0 or 1
+		wrap.btn.TextColor3 = on and COLOR.cyan or COLOR.muted
+	end
+	if ui.sheet and ui.sheet.Visible then closeSheet() end
+	if ui.chipRow then ui.chipRow.Visible = not isSend end
+	if ui.rescanBtn then ui.rescanBtn.Visible = not isSend end
+	if ui.stats then ui.stats.Visible = not isSend end
+	if ui.listView then ui.listView.Visible = not isSend end
+	if ui.emptyLabel and isSend then ui.emptyLabel.Visible = false end
+	if ui.sendView then ui.sendView.Visible = isSend end
+	if isSend then
+		renderSend()
+	else
+		rebuildList()
+	end
+end
+
 -- ---- scan runner ----------------------------------------------------------
 local function startScan()
 	if scanning then return end
@@ -1787,6 +2172,26 @@ local function buildUI()
 		TextColor3 = COLOR.dim,
 	})
 
+	ui.tabs = {}
+	local tabDefs = {
+		{ key = "scanner", label = "SCANNER", x = 104, w = 76 },
+		{ key = "send", label = "SEND", x = 186, w = 58 },
+	}
+	for _, def in ipairs(tabDefs) do
+		local btn = new("TextButton", {
+			Parent = topbar,
+			Position = UDim2.fromOffset(def.x, 7),
+			Size = UDim2.fromOffset(def.w, 26),
+			BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false,
+			BackgroundColor3 = COLOR.raised,
+			Font = Enum.Font.GothamSemibold, TextSize = 10,
+			Text = def.label, TextColor3 = COLOR.muted,
+		})
+		corner(btn, 6)
+		btn.Activated:Connect(function() setTab(def.key) end)
+		ui.tabs[def.key] = { btn = btn }
+	end
+
 	local statusPill = new("TextLabel", {
 		Parent = topbar,
 		AnchorPoint = Vector2.new(1, 0.5),
@@ -1839,6 +2244,7 @@ local function buildUI()
 		Position = UDim2.fromOffset(10, TOP_H + 4),
 		Size = UDim2.fromOffset(292, TABS_H - 6),
 	})
+	ui.chipRow = chipRow
 	local chipLayout = new("UIListLayout", { Parent = chipRow })
 	chipLayout.FillDirection = Enum.FillDirection.Horizontal
 	chipLayout.SortOrder = Enum.SortOrder.LayoutOrder
@@ -1894,6 +2300,7 @@ local function buildUI()
 	})
 	corner(stats, 8)
 	stroke(stats, COLOR.line, 1)
+	ui.stats = stats
 
 	local function statBlock(index, label, value)
 		local x = 12 + (index - 1) * 100
@@ -1952,6 +2359,63 @@ local function buildUI()
 		TextColor3 = COLOR.muted,
 	})
 	ui.emptyLabel = emptyLabel
+
+	-- send tab (curated sections to copy back) ----------------------------------
+	local sendView = new("Frame", {
+		Parent = root, Visible = false, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(0, SEND_Y),
+		Size = UDim2.fromOffset(BASE_W, SEND_H),
+	})
+	ui.sendView = sendView
+
+	local sendList = new("ScrollingFrame", {
+		Parent = sendView, Name = "SendList",
+		BackgroundTransparency = 1, BorderSizePixel = 0,
+		Position = UDim2.fromOffset(0, 0),
+		Size = UDim2.fromOffset(BASE_W, SEND_LIST_H),
+		CanvasSize = UDim2.new(0, 0, 0, 0),
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		ScrollBarThickness = 4, ScrollBarImageTransparency = 0.4,
+		ScrollBarImageColor3 = COLOR.muted,
+		ClipsDescendants = true,
+	})
+	local sendLayout = new("UIListLayout", { Parent = sendList })
+	sendLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	sendLayout.FillDirection = Enum.FillDirection.Vertical
+	sendLayout.Padding = UDim.new(0, 6)
+	sendLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	ui.sendList = sendList
+	ui.updateSendCanvas = autoCanvas(sendList, sendLayout)
+
+	local sendBar = new("Frame", {
+		Parent = sendView, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(0, SEND_LIST_H + 4),
+		Size = UDim2.fromOffset(BASE_W, SEND_BAR_H),
+	})
+
+	local sendCopyAll = new("TextButton", {
+		Parent = sendBar,
+		Position = UDim2.fromOffset(10, 5),
+		Size = UDim2.fromOffset(170, 38),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.cyan,
+		Font = Enum.Font.GothamBold, TextSize = 12, Text = "COPY SELECTED",
+		TextColor3 = COLOR.bg,
+	})
+	corner(sendCopyAll, 8)
+	sendCopyAll.Activated:Connect(function() copySendSelected() end)
+	ui.sendCopyAll = sendCopyAll
+
+	local sendLabel = new("TextLabel", {
+		Parent = sendBar, BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -12, 0.5, 0),
+		Size = UDim2.fromOffset(210, 16),
+		Font = Enum.Font.Code, TextSize = 10, Text = "",
+		TextXAlignment = Enum.TextXAlignment.Right,
+		TextColor3 = COLOR.muted,
+	})
+	ui.sendLabel = sendLabel
 
 	-- live console --------------------------------------------------------------
 	local console = new("Frame", {
@@ -2191,6 +2655,7 @@ local function buildUI()
 		TextColor3 = COLOR.dim,
 	})
 
+	setTab("scanner")
 	refreshSpyButton()
 	setLive(false)
 	setWindowVisible(true)

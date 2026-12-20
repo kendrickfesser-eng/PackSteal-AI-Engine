@@ -153,8 +153,8 @@ learned reliability correlates with real outcomes.
 
 ## VPZ HUB — mobile game scanner (executor script)
 
-`ScriptHub.lua` is a self-contained, mobile-friendly scanner window — one tab,
-no Rayfield, no PackAI dependency. Run it from an executor:
+`ScriptHub.lua` is a self-contained, mobile-friendly scanner window — two tabs
+(SCANNER · SEND), no Rayfield, no PackAI dependency. Run it from an executor:
 
 `loadstring(game:HttpGet("https://raw.githubusercontent.com/kendrickfesser-eng/PackSteal-AI-Engine/main/ScriptHub.lua"))()`
 
@@ -185,6 +185,10 @@ no Rayfield, no PackAI dependency. Run it from an executor:
   short COPIED flash on the card.
 * **Saved scan** — each scan is written to `vpz_last_scan.txt`; on the next launch
   a SAVED SCAN card offers to reload it (rows marked SAVED; firing needs RESCAN).
+* **SEND tab** — second tab for what to send back: tickable sections SUMMARY,
+  BYPASS, REMOTES, INTERACTIONS and CHECKS + HOT, each with a one-line reason,
+  a preview of what is inside and its own COPY; COPY SELECTED copies every
+  ticked section into one send pack.
 * **Mobile** — the window scales to the viewport, touch-drag on the top bar, 34px
   buttons, and a VPZ bubble brings the window back after minimize (× closes,
   RightControl toggles).
