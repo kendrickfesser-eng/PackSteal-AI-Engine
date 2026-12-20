@@ -185,12 +185,16 @@ learned reliability correlates with real outcomes.
   short COPIED flash on the card.
 * **Saved scan** — each scan is written to `vpz_last_scan.txt`; on the next launch
   a SAVED SCAN card offers to reload it (rows marked SAVED; firing needs RESCAN).
-* **BYPASS tab** — third tab: 15 plain-word detectors (script source, arg
-  templates, fire-only remotes, client stats, bypass score, admin UIs, admin
-  tools, attributes, cash values, nil objects, namecall hooks, cold remotes,
-  unreliable remotes, safe zones, key strings). An intro explains the dots and
-  how they read; every card has its COPY and COPY ALL packs the whole bypass
-  report.
+* **BYPASS tab** — third tab: 45 plain-word detectors — the 15 bypass checks
+  (script source, arg templates, fire-only remotes, client stats, bypass score,
+  admin UIs, admin tools, attributes, cash values, nil objects, namecall hooks,
+  cold remotes, unreliable remotes, safe zones, key strings) plus 30 mechanic
+  finders (leaderstats, shop UI, gamepasses, trade, rebirth, pets, gacha,
+  quests, collectibles, portals, stages, doors, NPCs, enemies, combat, effects,
+  healing, movement modifiers, vehicles, time cycle, events, daily, UI buttons,
+  upgrades, loot, crafting, auto, level/XP, network, verbs). An intro explains
+  the dots and how they read; every card has its COPY and COPY ALL packs the
+  whole bypass report.
 * **SEND tab** — second tab for what to send the AI, best first: 1 FIRST
   (summary), 2 OP (top targets), 3 BEST (bypass detectors), 4-5 HIGH (bypass,
   remotes), 6 GOOD (checks + hot), 7-8 OK (interactions, diff) — tickable,

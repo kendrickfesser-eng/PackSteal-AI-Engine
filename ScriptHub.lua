@@ -26,9 +26,14 @@
 	    6 GOOD checks, 7-8 OK interactions / diff — tickable, each COPY,
 	    COPY SELECTED packs them, plus a webhook SEND box.
 	BYPASS tab:
-	  • 15 plain-word detectors with an intro — source, templates, fire-only,
-	    stats, score, admin UIs, tools, attributes, values, nil, hooks, cold,
-	    unreliable, zones, keys — every card COPY, COPY ALL for the report.
+	  • 45 plain-word detectors with an intro — the 15 bypass checks (source,
+	    templates, fire-only, stats, score, admin UIs, tools, attributes,
+	    values, nil, hooks, cold, unreliable, zones, keys) plus 30 mechanic
+	    finders (leaderstats, shop, gamepasses, trade, rebirth, pets, gacha,
+	    quests, collectibles, portals, stages, doors, NPCs, enemies, combat,
+	    effects, healing, movement, vehicles, time, events, daily, UI buttons,
+	    upgrades, loot, crafting, auto, level, network, verbs) — every card
+	    COPY, COPY ALL for the report.
 	Watch + spy: WATCH re-checks every 4s for new remotes / prompts / checks;
 	SPY streams FireServer / InvokeServer calls into the console.
 ]]
@@ -212,6 +217,11 @@ local function newScan()
 		scriptList = {},
 		valueList = {},
 		guiList = {},
+		nameList = {},
+		touchList = {},
+		seatList = {},
+		humList = {},
+		spawnList = {},
 		coldDone = false,
 		touches = 0,
 		nodes = 0,
@@ -495,6 +505,10 @@ local function scanTree(scan, log)
 		local inst = descendants[i]
 		local okC, class = pcall(function() return inst.ClassName end)
 		if okC and type(class) == "string" then
+			local okN, nm = pcall(function() return tostring(inst.Name) end)
+			if okN and scan.nameList and #scan.nameList < 60000 then
+				scan.nameList[#scan.nameList + 1] = { inst = inst, lower = nm:lower(), class = class }
+			end
 			if REMOTE_TAG[class] then
 				addRemote(scan, inst, false, class)
 			elseif class == "ProximityPrompt" then
@@ -503,10 +517,24 @@ local function scanTree(scan, log)
 				addClicker(scan, inst)
 			elseif class == "TouchTransmitter" then
 				scan.touches = scan.touches + 1
+				if scan.touchList and #scan.touchList < 200 then
+					scan.touchList[#scan.touchList + 1] = inst
+				end
+			elseif class == "VehicleSeat" then
+				if scan.seatList and #scan.seatList < 80 then
+					scan.seatList[#scan.seatList + 1] = inst
+				end
+			elseif class == "Humanoid" then
+				if scan.humList and #scan.humList < 200 then
+					scan.humList[#scan.humList + 1] = inst
+				end
+			elseif class == "SpawnLocation" then
+				if scan.spawnList and #scan.spawnList < 60 then
+					scan.spawnList[#scan.spawnList + 1] = inst
+				end
 			elseif class == "Script" or class == "LocalScript" or class == "ModuleScript" then
-				local okN, name = pcall(function() return tostring(inst.Name) end)
-				if okN and isCheckName(name) then
-					addCheckScript(scan, fullPath(inst), name)
+				if okN and isCheckName(nm) then
+					addCheckScript(scan, fullPath(inst), nm)
 				end
 				if scan.scriptList and #scan.scriptList < 300 then
 					scan.scriptList[#scan.scriptList + 1] = inst
@@ -1251,6 +1279,591 @@ local function runScoreScan(scan, log)
 	end
 end
 
+-- ---- 30 mechanic finders (each adds a plain-word card to the BYPASS tab) ----
+local PARTS = { Part = true, MeshPart = true, Model = true, Folder = true, SpawnLocation = true, UnionOperation = true }
+local VALUES = { IntValue = true, NumberValue = true, StringValue = true, BoolValue = true }
+
+local function readValueOf(inst)
+	local ok, v = pcall(function() return tostring(inst.Value) end)
+	if ok then return v end
+	return nil
+end
+
+local function attrLine(inst, words)
+	local ok, attrs = pcall(function() return inst:GetAttributes() end)
+	if not ok or type(attrs) ~= "table" then return "" end
+	for k, v in pairs(attrs) do
+		local lower = tostring(k):lower()
+		for _, w in ipairs(words) do
+			if lower:find(w, 1, true) then
+				return " · " .. tostring(k) .. "=" .. tostring(v)
+			end
+		end
+	end
+	return ""
+end
+
+local function valueLine(e, hit)
+	local extra = ""
+	if VALUES[e.class] then
+		local v = readValueOf(e.inst)
+		if v then extra = " = " .. v end
+	end
+	return ("[%s] %s%s (%s)%s"):format(e.class, fullPath(e.inst), extra, hit,
+		attrLine(e.inst, { "speed", "jump", "level", "xp", "value", "auto", "active" }))
+end
+
+local function scanWords(scan, words, limit, classes, lineFn)
+	local lines = {}
+	local count = 0
+	local list = scan.nameList or {}
+	for i = 1, #list do
+		local e = list[i]
+		if (not classes) or classes[e.class] then
+			local hit = nil
+			for _, w in ipairs(words) do
+				if e.lower:find(w, 1, true) then hit = w break end
+			end
+			if hit then
+				count = count + 1
+				if count <= (limit or 10) then
+					if lineFn then
+						local line = lineFn(e, hit)
+						if line then lines[#lines + 1] = line end
+					else
+						lines[#lines + 1] = ("[%s] %s (%s)"):format(tostring(e.class), fullPath(e.inst), hit)
+					end
+				end
+			end
+		end
+		if i % 8000 == 0 then task.wait() end
+	end
+	return count, lines
+end
+
+local function runWordMechanic(scan, log, key, title, how, words, opts)
+	opts = opts or {}
+	local lines = {}
+	local count = 0
+	for _, r in ipairs(scan.remotes) do
+		local lower = tostring(r.name or ""):lower()
+		local hit = nil
+		for _, w in ipairs(words) do
+			if lower:find(w, 1, true) then hit = w break end
+		end
+		if hit then
+			count = count + 1
+			if count <= (opts.limit or 10) then
+				lines[#lines + 1] = ("remote [%s] %s (%s)"):format(tostring(r.class), tostring(r.path), hit)
+			end
+		end
+	end
+	local count2, lines2 = scanWords(scan, words, opts.limit or 10, opts.classes, opts.lineFn)
+	count = count + count2
+	for _, l in ipairs(lines2) do
+		if #lines < 16 then lines[#lines + 1] = l end
+	end
+	if opts.extra then
+		local okE, extra = pcall(opts.extra, scan)
+		if okE and type(extra) == "table" then
+			count = count + (extra.count or 0)
+			for _, l in ipairs(extra.lines or {}) do
+				if #lines < 20 then lines[#lines + 1] = l end
+			end
+		end
+	end
+	pushDetector(scan, key, title, how, count > 0 and "on" or "info",
+		count > 0 and ((opts.summary or ("%d matches")):format(count)) or (opts.none or "nothing matched"), lines)
+	return count
+end
+
+local function runCombatTools(scan)
+	local out = { count = 0, lines = {} }
+	local seen = {}
+	local boxes = {}
+	pcall(function() if LP and LP.Backpack then boxes[#boxes + 1] = LP.Backpack end end)
+	pcall(function() if LP and LP.Character then boxes[#boxes + 1] = LP.Character end end)
+	local words = { "damage", "hit", "attack", "sword", "gun", "blade", "weapon" }
+	for _, box in ipairs(boxes) do
+		local okK, kids = pcall(function() return box:GetDescendants() end)
+		if okK and type(kids) == "table" then
+			for i = 1, #kids do
+				local t = kids[i]
+				local okC, cls = pcall(function() return t.ClassName end)
+				if okC and cls == "Tool" then
+					local okN, nm = pcall(function() return tostring(t.Name) end)
+					if okN then
+						local lower = nm:lower()
+						local hit = nil
+						for _, w in ipairs(words) do
+							if lower:find(w, 1, true) then hit = w break end
+						end
+						if hit then
+							local path = fullPath(t)
+							if not seen[path] then
+								seen[path] = true
+								out.count = out.count + 1
+								if out.count <= 8 then
+									out.lines[#out.lines + 1] = ("tool %s (%s)%s"):format(path, hit, attrLine(t, { "damage", "attack" }))
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	return out
+end
+
+local function runLeaderstatsScan(scan, log)
+	local how = "Reads your leaderstats folder and lists every stat the game tracks with its name, class and current value — the exact stat names a script must use."
+	local lines = {}
+	local count = 0
+	local okF, folder = pcall(function() return LP:FindFirstChild("leaderstats") end)
+	if okF and folder then
+		local okK, kids = pcall(function() return folder:GetChildren() end)
+		if okK and type(kids) == "table" then
+			for i = 1, #kids do
+				local k = kids[i]
+				count = count + 1
+				if count <= 12 then
+					local okN, nm = pcall(function() return tostring(k.Name) end)
+					local okC, cls = pcall(function() return tostring(k.ClassName) end)
+					local v = readValueOf(k)
+					lines[#lines + 1] = ("%s = %s [%s]"):format(okN and nm or "?", v or "?", okC and cls or "?")
+				end
+			end
+		end
+	end
+	pushDetector(scan, "leaderstats", "LEADERSTATS", how, count > 0 and "on" or "info",
+		count > 0 and ("%d stats in leaderstats"):format(count) or "no leaderstats folder found", lines)
+	if log then log(("leaderstats · %d stats"):format(count), count > 0 and "amber" or "muted") end
+end
+
+local function runShopScan(scan, log)
+	local how = "Looks for shop and store screens and frames and lists the buttons under them — the exact local click targets a script can press."
+	local words = { "shop", "store", "buy", "offers", "market" }
+	local lines, count = {}, 0
+	for _, e in ipairs(scan.nameList or {}) do
+		if e.class == "ScreenGui" or e.class == "Frame" or e.class == "ScrollingFrame" then
+			local hit = nil
+			for _, w in ipairs(words) do
+				if e.lower:find(w, 1, true) then hit = w break end
+			end
+			if hit then
+				count = count + 1
+				if count <= 10 then
+					local buttons = {}
+					local okK, kids = pcall(function() return e.inst:GetDescendants() end)
+					if okK and type(kids) == "table" then
+						for j = 1, #kids do
+							if #buttons >= 4 then break end
+							local okB, cls = pcall(function() return kids[j].ClassName end)
+							if okB and cls == "TextButton" then
+								local okN, nm = pcall(function() return tostring(kids[j].Name) end)
+								if okN then buttons[#buttons + 1] = nm end
+							end
+						end
+					end
+					lines[#lines + 1] = ("%s (%s)%s"):format(fullPath(e.inst), hit,
+						#buttons > 0 and (" · buttons: " .. table.concat(buttons, ", ")) or "")
+				end
+			end
+		end
+	end
+	pushDetector(scan, "shop", "SHOP UI", how, count > 0 and "on" or "info",
+		count > 0 and ("%d shop-looking screens or frames"):format(count) or "no shop UI found", lines)
+end
+
+local function runCollectibleScan(scan, log)
+	local how = "Finds parts that are touched to collect (coins, orbs, gems) and lists them with their class — firetouchinterest can touch them from anywhere."
+	local words = { "coin", "orb", "collect", "gem", "star" }
+	local lines, count = {}, 0
+	for _, tr in ipairs(scan.touchList or {}) do
+		local okP, par = pcall(function() return tr.Parent end)
+		if okP and par then
+			local okN, nm = pcall(function() return tostring(par.Name) end)
+			if okN then
+				local lower = nm:lower()
+				local hit = nil
+				for _, w in ipairs(words) do
+					if lower:find(w, 1, true) then hit = w break end
+				end
+				if hit then
+					count = count + 1
+					if count <= 15 then
+						local okC, cls = pcall(function() return tostring(par.ClassName) end)
+						lines[#lines + 1] = ("[%s] %s (%s)"):format(okC and cls or "?", fullPath(par), hit)
+					end
+				end
+			end
+		end
+	end
+	lines[#lines + 1] = "firetouchinterest: " .. (hasFn("firetouchinterest") and "ready" or "missing")
+	pushDetector(scan, "collectibles", "COLLECTIBLES", how, count > 0 and "on" or "info",
+		count > 0 and ("%d collectible touch parts"):format(count) or "no coin or orb touch parts", lines)
+end
+
+local function runPortalScan(scan, log)
+	local how = "Finds teleport pads and portals (parts or models named teleport, portal, warp) with their prompts, touches and destination hints."
+	local words = { "teleport", "portal", "warp" }
+	local lines, count = {}, 0
+	local list = scan.nameList or {}
+	for i = 1, #list do
+		local e = list[i]
+		if PARTS[e.class] then
+			local hit = nil
+			for _, w in ipairs(words) do
+				if e.lower:find(w, 1, true) then hit = w break end
+			end
+			if hit then
+				count = count + 1
+				if count <= 10 then
+					local path = fullPath(e.inst)
+					local prompts = 0
+					for _, p in ipairs(scan.prompts) do
+						if tostring(p.path):sub(1, #path + 1) == path .. "." then prompts = prompts + 1 end
+					end
+					local hints = {}
+					local okK, kids = pcall(function() return e.inst:GetChildren() end)
+					if okK and type(kids) == "table" then
+						for j = 1, #kids do
+							local okC, cls = pcall(function() return kids[j].ClassName end)
+							if okC and (cls == "StringValue" or cls == "IntValue" or cls == "NumberValue") then
+								local okN, nm = pcall(function() return tostring(kids[j].Name) end)
+								local v = readValueOf(kids[j])
+								if okN and v then hints[#hints + 1] = nm .. "=" .. v end
+							end
+						end
+					end
+					lines[#lines + 1] = ("[%s] %s (%s)%s%s"):format(tostring(e.class), path, hit,
+						prompts > 0 and (" · prompts: " .. tostring(prompts)) or "",
+						#hints > 0 and (" · " .. table.concat(hints, ", ")) or "")
+				end
+			end
+		end
+		if i % 8000 == 0 then task.wait() end
+	end
+	pushDetector(scan, "portals", "PORTALS", how, count > 0 and "on" or "info",
+		count > 0 and ("%d teleport or portal objects"):format(count) or "no teleport or portal names", lines)
+end
+
+local function runStageScan(scan, log)
+	local how = "Lists spawn points and parts or folders named checkpoint, stage, level or wave, with the nearest one to you — the map's progress markers."
+	local words = { "checkpoint", "stage", "wave", "level" }
+	local lines, count = {}, 0
+	local nearest, nearestD = nil, nil
+	local root = nil
+	pcall(function()
+		local char = LP.Character
+		if char then root = char:FindFirstChild("HumanoidRootPart") end
+	end)
+	local pos = nil
+	if root then pcall(function() pos = root.Position end) end
+	local list = scan.nameList or {}
+	for i = 1, #list do
+		local e = list[i]
+		local isSpawn = e.class == "SpawnLocation"
+		local hit = nil
+		if not isSpawn and PARTS[e.class] then
+			for _, w in ipairs(words) do
+				if e.lower:find(w, 1, true) then hit = w break end
+			end
+		end
+		if isSpawn or hit then
+			count = count + 1
+			local p = nil
+			pcall(function() p = e.inst.Position end)
+			local dist = nil
+			if pos and p then
+				local okD, d = pcall(function() return (p - pos).Magnitude end)
+				if okD and type(d) == "number" then dist = d end
+			end
+			if dist and (not nearestD or dist < nearestD) then
+				nearestD = dist
+				nearest = e
+			end
+			if count <= 10 then
+				lines[#lines + 1] = ("[%s] %s (%s)%s"):format(tostring(e.class), fullPath(e.inst),
+					isSpawn and "spawn" or hit, dist and (" · " .. tostring(math.floor(dist)) .. " studs") or "")
+			end
+		end
+		if i % 8000 == 0 then task.wait() end
+	end
+	if nearest then
+		lines[#lines + 1] = ("nearest: %s"):format(fullPath(nearest.inst))
+	end
+	pushDetector(scan, "stages", "STAGES / CHECKPOINTS", how, count > 0 and "on" or "info",
+		count > 0 and ("%d spawn or stage markers"):format(count) or "no spawns or stage names found", lines)
+end
+
+local function runNpcScan(scan, log)
+	local how = "Lists humanoid models in the map that are not players (NPCs), with their names and prompt text — the world characters a script can talk to."
+	local myChar = LP and LP.Character
+	local lines, count = {}, 0
+	for _, h in ipairs(scan.humList or {}) do
+		local parent = nil
+		pcall(function() parent = h.Parent end)
+		if parent and parent ~= myChar then
+			local inWs = false
+			pcall(function() inWs = parent:IsDescendantOf(workspace) == true end)
+			if inWs then
+				count = count + 1
+				if count <= 10 then
+					local path = fullPath(parent)
+					local promptText = ""
+					for _, p in ipairs(scan.prompts) do
+						if tostring(p.path):sub(1, #path + 1) == path .. "." then
+							promptText = " · " .. tostring(p.action or "?") .. " / " .. tostring(p.object or "?")
+							break
+						end
+					end
+					lines[#lines + 1] = path .. promptText
+				end
+			end
+		end
+	end
+	pushDetector(scan, "npcs", "NPCs", how, count > 0 and "on" or "info",
+		count > 0 and ("%d humanoid NPCs in the map"):format(count) or "no NPC humanoids found", lines)
+end
+
+local function runEnemyScan(scan, log)
+	local how = "Lists humanoid models named enemy, boss, monster, mob or guard (or with a health attribute) with MaxHealth — the combat targets."
+	local words = { "enemy", "boss", "monster", "mob", "guard" }
+	local myChar = LP and LP.Character
+	local lines, count = {}, 0
+	local seen = {}
+	for _, h in ipairs(scan.humList or {}) do
+		local parent = nil
+		pcall(function() parent = h.Parent end)
+		if parent and parent ~= myChar then
+			local path = fullPath(parent)
+			if not seen[path] then
+				local lower = tostring(path):lower()
+				local hit = nil
+				for _, w in ipairs(words) do
+					if lower:find(w, 1, true) then hit = w break end
+				end
+				local hasHp = attrLine(parent, { "health", "hp" }) ~= "" or attrLine(h, { "health", "hp" }) ~= ""
+				if hit or hasHp then
+					seen[path] = true
+					count = count + 1
+					if count <= 10 then
+						local mh = nil
+						pcall(function() mh = h.MaxHealth end)
+						lines[#lines + 1] = ("%s (%s)%s"):format(path, hit or "health",
+							mh and (" · MaxHealth " .. tostring(math.floor(mh))) or "")
+					end
+				end
+			end
+		end
+	end
+	pushDetector(scan, "enemies", "ENEMIES / BOSSES", how, count > 0 and "on" or "info",
+		count > 0 and ("%d enemy-like humanoids"):format(count) or "no enemy-looking humanoids", lines)
+end
+
+local function runVehicleScan(scan, log)
+	local how = "Lists models with a VehicleSeat (or named car, bike, vehicle, boat, plane) with seat count — sit locally with Seat:Sit."
+	local lines, count = {}, 0
+	local seen = {}
+	local words = { "car", "bike", "vehicle", "boat", "plane", "truck" }
+	local function addModel(inst, why)
+		if not inst then return end
+		local path = fullPath(inst)
+		if seen[path] then return end
+		seen[path] = true
+		count = count + 1
+		if count <= 10 then
+			local seats = 0
+			local okK, kids = pcall(function() return inst:GetDescendants() end)
+			if okK and type(kids) == "table" then
+				for j = 1, #kids do
+					local okC, cls = pcall(function() return kids[j].ClassName end)
+					if okC and cls == "VehicleSeat" then seats = seats + 1 end
+				end
+			end
+			lines[#lines + 1] = ("%s (%s) · seats %d"):format(path, why, seats)
+		end
+	end
+	for _, seat in ipairs(scan.seatList or {}) do
+		local parent = nil
+		pcall(function() parent = seat.Parent end)
+		if parent then
+			local model = parent
+			pcall(function()
+				while model and model ~= workspace and model.Parent ~= workspace and model.Parent ~= nil do
+					model = model.Parent
+				end
+			end)
+			addModel(model or parent, "seat")
+		end
+	end
+	local list = scan.nameList or {}
+	for i = 1, #list do
+		local e = list[i]
+		if e.class == "Model" or e.class == "VehicleSeat" then
+			for _, w in ipairs(words) do
+				if e.lower:find(w, 1, true) then
+					addModel(e.inst, w)
+					break
+				end
+			end
+		end
+		if i % 8000 == 0 then task.wait() end
+	end
+	pushDetector(scan, "vehicles", "VEHICLES", how, count > 0 and "on" or "info",
+		count > 0 and ("%d vehicles or seats found"):format(count) or "no vehicles or seats found", lines)
+end
+
+local function runTimeCycleScan(scan, log)
+	local how = "Reads Lighting clock time, brightness and shadows twice 2 seconds apart to say if the day changes on its own or is fixed."
+	local lines = {}
+	local t1, t2, bright, shadows = nil, nil, nil, nil
+	pcall(function()
+		local L = service("Lighting")
+		t1 = tonumber(L.ClockTime) or 0
+		bright = L.Brightness
+		shadows = L.GlobalShadows
+	end)
+	task.wait(2)
+	pcall(function()
+		local L = service("Lighting")
+		t2 = tonumber(L.ClockTime) or 0
+	end)
+	local moving = (t1 and t2 and math.abs(t2 - t1) > 0.01) == true
+	lines[#lines + 1] = ("ClockTime %s → %s"):format(tostring(t1), tostring(t2))
+	lines[#lines + 1] = ("Brightness = %s · GlobalShadows = %s"):format(tostring(bright), tostring(shadows))
+	pushDetector(scan, "timecycle", "TIME CYCLE", how, moving and "on" or "info",
+		moving and "the day moves on its own" or "the day is fixed (stopped clock)", lines)
+end
+
+local function runUiButtonScan(scan, log)
+	local how = "Collects every TextButton in your PlayerGui, grouped by screen, with its name, text and path — the exact local click targets a script can press."
+	local lines, count = {}, 0
+	for i = 1, #(scan.guiList or {}) do
+		local gui = scan.guiList[i]
+		local inPlayerGui = false
+		pcall(function()
+			local pg = LP:FindFirstChild("PlayerGui")
+			inPlayerGui = (pg ~= nil and gui:IsDescendantOf(pg) == true)
+		end)
+		if inPlayerGui then
+			local okK, kids = pcall(function() return gui:GetDescendants() end)
+			if okK and type(kids) == "table" then
+				for j = 1, #kids do
+					local okB, cls = pcall(function() return kids[j].ClassName end)
+					if okB and cls == "TextButton" then
+						count = count + 1
+						if count <= 40 then
+							local okN, nm = pcall(function() return tostring(kids[j].Name) end)
+							local okT, tx = pcall(function() return tostring(kids[j].Text) end)
+							lines[#lines + 1] = ("[%s] %s = %s · %s"):format(tostring(gui.Name),
+								okN and nm or "?", okT and tx or "", fullPath(kids[j]))
+						end
+					end
+				end
+			end
+		end
+	end
+	pushDetector(scan, "uibuttons", "UI BUTTONS", how, count > 0 and "on" or "info",
+		count > 0 and ("%d TextButtons in PlayerGui"):format(count) or "no TextButtons in PlayerGui", lines)
+end
+
+local function runNetworkScan(scan, log)
+	local how = "Shows ping, streaming and the camera type so scripts know the network baseline before trusting positions or speeds."
+	local lines = {}
+	local ping = nil
+	pcall(function() ping = LP:GetNetworkPing() end)
+	if ping then
+		lines[#lines + 1] = ("ping ≈ %d ms"):format(math.floor((tonumber(ping) or 0) * 1000 + 0.5))
+	else
+		lines[#lines + 1] = "ping = ?"
+	end
+	local streaming = nil
+	pcall(function() streaming = workspace.StreamingEnabled == true end)
+	lines[#lines + 1] = "StreamingEnabled = " .. tostring(streaming)
+	local camType, camSubject = "?", "?"
+	pcall(function()
+		local cam = workspace.CurrentCamera
+		if cam then
+			camType = tostring(cam.CameraType)
+			if cam.CameraSubject then camSubject = tostring(cam.CameraSubject.ClassName) end
+		end
+	end)
+	lines[#lines + 1] = ("CameraType = %s · CameraSubject = %s"):format(camType, camSubject)
+	local parts = 0
+	for _, e in ipairs(scan.nameList or {}) do
+		if e.class == "Part" or e.class == "MeshPart" then parts = parts + 1 end
+	end
+	lines[#lines + 1] = ("parts in the tree: %d%s"):format(parts, streaming and " (more may stream in later)" or "")
+	pushDetector(scan, "network", "NETWORK BASELINE", how, "info",
+		("ping %s ms · streaming %s"):format(ping and tostring(math.floor((tonumber(ping) or 0) * 1000)) or "?", tostring(streaming)), lines)
+end
+
+local function runVerbScan(scan, log)
+	local how = "Reads the action and object text of every prompt and lists the unique words with counts (Steal ×12, Open ×4) — the game's interaction vocabulary."
+	local counts = {}
+	for _, p in ipairs(scan.prompts) do
+		for _, text in ipairs({ tostring(p.action or ""), tostring(p.object or "") }) do
+			local first = text:match("([%a]+)")
+			if first then
+				local lower = first:lower()
+				counts[lower] = (counts[lower] or 0) + 1
+			end
+		end
+	end
+	local sorted = {}
+	for word, n in pairs(counts) do sorted[#sorted + 1] = { word = word, n = n } end
+	table.sort(sorted, function(a, b) return a.n > b.n end)
+	local lines = {}
+	for i = 1, math.min(#sorted, 15) do
+		lines[#lines + 1] = ("%s ×%d"):format(sorted[i].word, sorted[i].n)
+	end
+	pushDetector(scan, "verbs", "VERBS", how, #sorted > 0 and "on" or "info",
+		#sorted > 0 and ("%d unique words from %d prompts"):format(#sorted, #scan.prompts) or "no prompt text to read", lines)
+end
+
+local MECH_SPECS = {
+	{ key = "trade", title = "TRADE", how = "Scans remotes, UIs and values for trade, offer, accept or decline — the exact trade flow names a script needs.", words = { "trade", "offer", "accept", "decline" }, summary = "%d trade-looking matches", none = "no trade names found" },
+	{ key = "rebirth", title = "REBIRTH", how = "Scans values, labels and remotes for rebirth, prestige or reborn, with the value when it is a value object.", words = { "rebirth", "prestige", "reborn" }, summary = "%d rebirth-looking matches", none = "no rebirth names found", lineFn = valueLine },
+	{ key = "pets", title = "PETS", how = "Scans folders, values and UIs for pet, pets, inventory or equip — the pet system names.", words = { "pet", "pets", "inventory", "equip" }, summary = "%d pet or inventory matches", none = "no pet names found" },
+	{ key = "gacha", title = "GACHA", how = "Scans remotes and buttons for egg, hatch, roll, spin or crate — the roll / gacha names.", words = { "egg", "hatch", "roll", "spin", "crate" }, summary = "%d gacha-looking matches", none = "no gacha names found" },
+	{ key = "quests", title = "QUESTS", how = "Scans remotes, folders and labels for quest, mission, task, challenge or order.", words = { "quest", "mission", "task", "challenge", "order" }, summary = "%d quest or mission matches", none = "no quest names found" },
+	{ key = "doors", title = "DOORS", how = "Finds doors, gates and keycards with their lock state attribute so scripts know the unlock condition name.", words = { "door", "gate", "keycard", "locked" }, classes = PARTS, summary = "%d door or lock matches", none = "no door names found", lineFn = function(e, hit) return ("[%s] %s (%s)%s"):format(e.class, fullPath(e.inst), hit, attrLine(e.inst, { "lock", "open", "key", "state" })) end },
+	{ key = "combat", title = "COMBAT", how = "Scans remotes and tools for damage, hit, attack, slash, swing or stun with their Damage or Attack values.", words = { "damage", "hit", "attack", "slash", "swing", "stun" }, summary = "%d combat-looking matches", none = "no combat names found", extra = runCombatTools },
+	{ key = "effects", title = "STATUS EFFECTS", how = "Scans remotes, values and labels for stun, slow, freeze, burn, poison, bleed or effect.", words = { "stun", "slow", "freeze", "burn", "poison", "bleed", "effect" }, summary = "%d effect-looking matches", none = "no effect names found" },
+	{ key = "healing", title = "HEALING", how = "Scans values, buttons and remotes for heal, potion, med, healthpack or revive.", words = { "heal", "potion", "med", "healthpack", "revive" }, summary = "%d healing-looking matches", none = "no healing names found", lineFn = valueLine },
+	{ key = "movement", title = "MOVEMENT MODIFIERS", how = "Finds attributes, values and remotes named speed, walkspeed, jump, jumppower, jumpheight or boost.", words = { "speed", "walkspeed", "jumppower", "jumpheight", "boost", "jump" }, summary = "%d movement modifier names", none = "no movement modifier names", lineFn = valueLine },
+	{ key = "events", title = "EVENTS", how = "Scans names, labels and attributes for event, season, halloween, xmas, winter or limited.", words = { "event", "season", "halloween", "xmas", "christmas", "winter", "limited" }, summary = "%d event-looking matches", none = "no event names found" },
+	{ key = "daily", title = "DAILY / COOLDOWNS", how = "Scans buttons, values and remotes for daily, reward, claim, cooldown or timer.", words = { "daily", "reward", "claim", "cooldown", "timer" }, summary = "%d daily or cooldown matches", none = "no daily or cooldown names", lineFn = valueLine },
+	{ key = "upgrades", title = "UPGRADES", how = "Scans remotes, labels and values for upgrade, boost, x2, multiplier or buff.", words = { "upgrade", "boost", "x2", "multiplier", "buff" }, summary = "%d upgrade or boost matches", none = "no upgrade names found" },
+	{ key = "loot", title = "LOOT / CHESTS", how = "Scans remotes, parts and folders for drop, loot, chest, crate or reward.", words = { "drop", "loot", "chest", "crate", "reward" }, summary = "%d loot-looking matches", none = "no loot names found" },
+	{ key = "crafting", title = "CRAFTING", how = "Scans remotes and buttons for craft, fuse, combine or merge.", words = { "craft", "fuse", "combine", "merge" }, summary = "%d crafting-looking matches", none = "no crafting names found" },
+	{ key = "auto", title = "AUTO / IDLE", how = "Scans remotes, values and buttons for auto, afk, idle or farm with their on/off value.", words = { "auto", "afk", "idle", "farm" }, summary = "%d auto or idle matches", none = "no auto names found", lineFn = valueLine },
+	{ key = "level", title = "LEVEL / XP", how = "Scans values and labels for level, xp, exp, progress or mastery with their values.", words = { "level", "xp", "exp", "progress", "mastery" }, summary = "%d level or XP matches", none = "no level names found", lineFn = valueLine },
+	{ key = "gamepasses", title = "GAMEPASSES", how = "Scans labels, buttons and attributes for gamepass, product, pass, robux or x2 with any product id attribute.", words = { "gamepass", "product", "pass", "robux", "x2" }, classes = { TextLabel = true, TextButton = true, ImageButton = true, StringValue = true, IntValue = true }, summary = "%d gamepass-looking matches", none = "no gamepass names found", lineFn = function(e, hit) return ("[%s] %s (%s)%s"):format(e.class, fullPath(e.inst), hit, attrLine(e.inst, { "id", "product", "pass" })) end },
+}
+
+local function runMechanicFinders(scan, log)
+	if log then log("running 30 mechanic finders …", "cyan") end
+	local specials = {
+		runLeaderstatsScan, runShopScan, runCollectibleScan, runPortalScan, runStageScan,
+		runNpcScan, runEnemyScan, runVehicleScan, runTimeCycleScan, runUiButtonScan,
+		runNetworkScan, runVerbScan,
+	}
+	for _, fn in ipairs(specials) do
+		local ok, err = pcall(fn, scan, log)
+		if not ok and log then log("mechanic error · " .. tostring(err), "red") end
+		task.wait()
+	end
+	for _, spec in ipairs(MECH_SPECS) do
+		local ok, err = pcall(runWordMechanic, scan, log, spec.key, spec.title, spec.how, spec.words, spec)
+		if not ok and log then log("mechanic error · " .. tostring(err), "red") end
+		task.wait()
+	end
+end
+
 local COLD_HOW = "Remotes that were never fired and have no client listener for 20 seconds while SPY or WATCH is on — old, dev or unused remotes are often the easiest targets."
 
 local function runAllDetectors(scan, log)
@@ -1267,6 +1880,7 @@ local function runAllDetectors(scan, log)
 		end
 		task.wait()
 	end
+	runMechanicFinders(scan, log)
 	pushDetector(scan, "cold", "COLD REMOTES", COLD_HOW, "info", "waiting — turn SPY or WATCH on for 20s", {})
 end
 
@@ -2724,7 +3338,7 @@ local function getSendSection(key)
 			key = key,
 			tier = "3 BEST",
 			title = "BYPASS DETECTORS",
-			why = "The 15 plain-language checks: source, templates, fire-only, stats, score, admin UIs, tools, attributes, values, nil, hooks, cold, unreliable, zones, keys.",
+			why = "The 45 plain-language checks: 15 bypass detectors plus 30 mechanic finders (leaderstats, shop, gamepasses, trade, rebirth, pets, gacha, quests, collectibles, portals, stages, doors, NPCs, enemies, combat, effects, healing, movement, vehicles, time, events, daily, UI buttons, upgrades, loot, crafting, auto, level, network, verbs).",
 			preview = ("%d of %d detectors found something"):format(found, #bp),
 			lines = lines,
 		}
@@ -3060,7 +3674,7 @@ renderSend = function()
 end
 
 -- ---- bypass tab: the 15 checks in plain words ------------------------------
-local BYPASS_INTRO = "These 15 checks look at the game from your side and show where a bypass is likely. Green dot = something found, amber = a clue to look at, red = the check could not run. Every card says in plain words what it checks, and its COPY button copies the result for the AI."
+local BYPASS_INTRO = "These 45 checks look at the game from your side and show where a bypass is likely. The first 15 are bypass checks, the next 30 find the game's mechanics (leaderstats, shop, pets, quests, stages, NPCs, combat, UI buttons …). Green dot = something found, amber = a clue to look at, red = the check could not run. Every card says in plain words what it checks, and its COPY button copies the result for the AI."
 
 local function detectorTone(state)
 	if state == "on" then return COLOR.green end
