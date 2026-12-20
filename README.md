@@ -151,26 +151,29 @@ learned reliability correlates with real outcomes.
 - Enemy AI is detected via real instances/tags only; a game update that removes
   those markers simply means no enemy threat data (feature flagged off).
 
-## Slate — standalone script hub GUI (executor script)
+## VPZ HUB — mobile game scanner (executor script)
 
-`ScriptHub.lua` is a self-contained, minimal script hub window — no Rayfield,
-no PackAI dependency. Run it from an executor:
+`ScriptHub.lua` is a self-contained, mobile-friendly scanner window — one tab,
+no Rayfield, no PackAI dependency. Run it from an executor:
 
 `loadstring(game:HttpGet("https://raw.githubusercontent.com/kendrickfesser-eng/PackSteal-AI-Engine/main/ScriptHub.lua"))()`
 
-* **Catalog** — edit the `CATALOG` table near the top of the file: `run = function() ... end`
-  for built-in code, `url = "https://..."` or `source = "..."` for remote scripts.
-  Ten built-in scripts ship (Fullbright, Clear Fog, Day / Night, Infinite Jump,
-  Speed Boost, Anti-AFK, Reset Character, Rejoin, Server Hop, Copy Server Info).
-* **Search + categories** — the sidebar has All, Favorites, Recent and one entry per
-  category used in the catalog; the search box filters name, description, category and tags.
-* **Run + status** — every script row has Run, Auto and a favorite star; the row shows
-  running / done (with time) / failed, and the status bar and toasts mirror it.
-* **Key gate** — default key `SLATE`; change `CONFIG.Key.Keys` (or `CONFIG.Key.Validate`)
-  before sharing. The unlock is remembered when the executor allows `writefile`.
-* **Settings** — dark / light theme, window size, toggle keybind (default `RightControl`),
-  Auto-load on inject (runs the scripts marked Auto when the hub loads).
-* **Console** — `_G.ScriptHub.show() / hide() / toggle() / destroy() / run("id")`.
+* **Remotes** — walks the whole DataModel and sweeps `getinstances()` in memory,
+  listing every RemoteEvent, RemoteFunction, UnreliableRemoteEvent, BindableEvent
+  and BindableFunction (path, parent class, client listener count, OUTSIDE / HOT badges).
+* **Bypass probe** — executor API (hookmetamethod, sethiddenproperty, setthreadidentity,
+  firesignal, fireproximityprompt, fireclickdetector, firetouchinterest, getconnections,
+  getinstances, …), the game metatable (writable or readonly), client listeners per
+  remote, proximity prompts / click detectors / touch transmitters, hot remote names
+  (give / kick / admin / shop …) and scripts named like checks.
+* **Filters** — REMOTES · HOT (name-matched, outside the tree, or with client
+  listeners) · BYPASS (every finding with an on / off / info dot).
+* **Live console** — the bottom panel streams timestamped scan steps
+  (`HH:MM:SS  …`) with a live clock and LIVE / IDLE dot; RESCAN re-runs the scan.
+* **COPY** — copies the full text report (stats, bypass list, remotes, interactions,
+  check scripts, hot remotes) to the clipboard to paste back for analysis.
+* **Mobile** — the window scales to the viewport, touch-drag on the top bar, 34px
+  buttons, and a VPZ bubble brings the window back after minimize (× closes,
+  RightControl toggles).
 
-Config is saved to `slate_hub.lua` via `writefile`; without it, settings are session-only
-and the Settings footer says so.
+Console: `_G.VPZ.show() / hide() / toggle() / rescan() / copy() / report()`.
