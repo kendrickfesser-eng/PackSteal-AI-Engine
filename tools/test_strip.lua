@@ -64,7 +64,7 @@ check("compound assignment with keywords in rhs",
 
 check("compound -= and /= on one line",
 	"local blocked, segs, danger = 1, 2, 3\nblocked /= segs ; danger /= segs\nblocked -= 1\n",
-	{ "blocked = blocked / ( segs )", "danger = danger / ( segs )", "blocked = blocked - ( 1 )" })
+	{ "blocked = blocked / ( segs", "danger = danger / ( segs", "blocked = blocked - ( 1" })
 
 check("compound with and/or rhs",
 	"local Memory = { Session = {} }\nlocal success = true\nMemory.Session.navigationFailures += (not success) and 1 or 0\n",

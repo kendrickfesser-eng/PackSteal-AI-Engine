@@ -241,7 +241,9 @@ end
 function AI.resetLearning()
 	LearningMemory.reset()
 	Acquire.reset()
-	PackDetector.resetBlacklist and PackDetector.resetBlacklist()
+	if PackDetector.resetBlacklist then
+		PackDetector.resetBlacklist()
+	end
 end
 
 return AI

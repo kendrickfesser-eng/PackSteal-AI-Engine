@@ -140,7 +140,8 @@ local function scoreRoute(route: Route): number
 	-- learned reliability dominates when known (nil = neutral 0.5)
 	base += (route.reliability or 0.5) * 600
 	-- degrading routes (recent failures) get penalized hard
-	if LearningMemory.reliability(route.id) and LearningMemory.reliability(route.id)! < 0.35 then
+	local rel = LearningMemory.reliability(route.id)
+	if rel and rel < 0.35 then
 		base -= 350
 	end
 	return base
