@@ -1,7 +1,9 @@
 # PackSteal AI Engine — Steal an Anime Pack (Roblox Luau)
 
 Autonomous observe → analyze → decide → execute → evaluate → improve engine for
-*Steal an Anime Pack*. No GUI. Code only.
+*Steal an Anime Pack*. The engine itself is UI-free; an optional cosmetic hub
+window (`HubUI`) is included and shown by the client entry point — it is
+presentation only and the AI modules never depend on it.
 
 ## File placement (Rojo) / manual Studio layout
 
@@ -15,6 +17,7 @@ ReplicatedStorage
    ├─ Config
    ├─ DecisionEngine
    ├─ DeliveryController
+   ├─ HubUI              (ModuleScript — cosmetic PRESETS-style window)
    ├─ LearningMemory
    ├─ NavigationController
    ├─ ObservationEngine

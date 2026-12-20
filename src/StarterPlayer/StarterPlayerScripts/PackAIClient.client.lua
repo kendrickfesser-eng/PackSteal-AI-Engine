@@ -1,4 +1,4 @@
--- PackAIClient.client.lua — engine entry point (no GUI)
+-- PackAIClient.client.lua — engine entry point (engine logic + optional cosmetic HubUI)
 -- Starts the AI engine, exposes control attributes so you can drive the test
 -- cycle from the Studio command bar, and prints periodic status.
 
@@ -15,6 +15,18 @@ local LP = Players.LocalPlayer
 --   require(game.ReplicatedStorage.PackAI).AI:resetLearning()
 --   require(game.ReplicatedStorage.PackAI).AI:status()
 PackAI.AI:start()
+
+-- Cosmetic hub window (styled "PRESETS" panel). Presentation only — the AI
+-- engine runs identically with or without it. Toggle with RightControl.
+local HubUI = PackAI.HubUI
+local UserInputService = game:GetService("UserInputService")
+HubUI.show()
+UserInputService.InputBegan:Connect(function(input, processed)
+	if processed then return end
+	if input.KeyCode == Enum.KeyCode.RightControl then
+		HubUI.toggle()
+	end
+end)
 
 -- Status print every 10s (controlled polling; harmless in Studio)
 task.spawn(function()

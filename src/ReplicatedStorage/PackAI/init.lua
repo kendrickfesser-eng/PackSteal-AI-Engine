@@ -5,6 +5,7 @@
 local AI = require(script.AIController)
 return {
 	AI = AI,
+	HubUI = require(script.HubUI),
 	Config = require(script.Config),
 	PackDetector = require(script.PackDetector),
 	Observation = require(script.ObservationEngine),
