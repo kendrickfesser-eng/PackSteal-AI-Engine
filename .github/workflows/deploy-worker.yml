@@ -1,10 +1,8 @@
 name: deploy-worker
 
 on:
-  push:
-    paths:
-      - "worker/**"
-      - ".github/workflows/deploy-worker.yml"
+  # Cloudflare Workers Builds deploys on every push to main. This workflow is
+  # only a manual fallback (Actions > deploy-worker > Run workflow).
   workflow_dispatch:
 
 jobs:
