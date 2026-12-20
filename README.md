@@ -186,9 +186,19 @@ learned reliability correlates with real outcomes.
 * **Saved scan** — each scan is written to `vpz_last_scan.txt`; on the next launch
   a SAVED SCAN card offers to reload it (rows marked SAVED; firing needs RESCAN).
 * **SEND tab** — second tab for what to send back: tickable sections SUMMARY,
-  BYPASS, REMOTES, INTERACTIONS and CHECKS + HOT, each with a one-line reason,
-  a preview of what is inside and its own COPY; COPY SELECTED copies every
-  ticked section into one send pack.
+  BYPASS, REMOTES, INTERACTIONS, CHECKS + HOT and DIFF (when a saved scan for
+  the same place is on disk), each with a one-line reason, a preview of what is
+  inside and its own COPY; COPY SELECTED copies every ticked section into one
+  send pack.
+* **Webhook SEND** — a webhook URL box in the SEND tab posts the ticked send
+  pack with the executor `request()` (Discord URLs are sent as JSON content);
+  the HTTP code / status shows next to it and the URL is saved to
+  `vpz_webhook.txt` so it survives a rejoin.
+* **Watch mode** — the WATCH button in the console header re-checks remotes,
+  prompts, click detectors and check scripts every 4s and only adds / logs what
+  is new; tap again to stop and see how many it found.
+* **Diff** — a new scan is compared with the saved scan on disk: remotes that
+  appeared, vanished and listener-count changes become the copyable DIFF section.
 * **Mobile** — the window scales to the viewport, touch-drag on the top bar, 34px
   buttons, and a VPZ bubble brings the window back after minimize (× closes,
   RightControl toggles).

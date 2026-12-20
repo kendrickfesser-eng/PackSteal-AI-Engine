@@ -22,8 +22,10 @@
 
 	SEND tab:
 	  • Tickable sections to copy back — SUMMARY, BYPASS, REMOTES,
-	    INTERACTIONS, CHECKS + HOT — each with its own COPY, plus
-	    COPY SELECTED for one packed report.
+	    INTERACTIONS, CHECKS + HOT and DIFF (vs the saved scan) — each with
+	    its own COPY, plus COPY SELECTED and a webhook SEND box.
+	Watch + spy: WATCH re-checks every 4s for new remotes / prompts / checks;
+	SPY streams FireServer / InvokeServer calls into the console.
 ]]
 
 -- ============================================================
@@ -59,8 +61,9 @@ local LIST_H = CONSOLE_Y - LIST_Y - 6            -- 206
 local CARD_W = 400
 local SEND_Y = TOP_H + 2
 local SEND_H = CONSOLE_Y - SEND_Y - 4
-local SEND_BAR_H = 48
-local SEND_LIST_H = SEND_H - SEND_BAR_H - 4
+local SEND_BAR_H = 44
+local SEND_HOOK_H = 42
+local SEND_LIST_H = SEND_H - SEND_BAR_H - SEND_HOOK_H - 8
 
 -- ============================================================
 -- 2. ENVIRONMENT — executor-safe helpers
@@ -191,7 +194,9 @@ local function newScan()
 		remotes = {},
 		remoteSeen = {},
 		prompts = {},
+		promptSeen = {},
 		clickers = {},
+		clickerSeen = {},
 		checkScripts = {},
 		checkSeen = {},
 		bypass = {},
@@ -313,8 +318,23 @@ local function addRemote(scan, inst, outside, class)
 	return rec
 end
 
+-- Revives a saved-scan record (no live instance) by path; adds a new record otherwise.
+local function adoptRemote(scan, inst, class)
+	if scan.remoteSeen and scan.remoteSeen[inst] then return nil end
+	local path = fullPath(inst)
+	for _, r in ipairs(scan.remotes) do
+		if r.inst == nil and r.path == path then
+			r.inst = inst
+			if scan.remoteSeen then scan.remoteSeen[inst] = r end
+			return nil
+		end
+	end
+	return addRemote(scan, inst, false, class)
+end
+
 local function addPrompt(scan, inst)
-	local p = { path = fullPath(inst), action = "", object = "", hold = 0, dist = 0, enabled = false }
+	if scan.promptSeen and scan.promptSeen[inst] then return nil end
+	local p = { path = fullPath(inst), action = "", object = "", hold = 0, dist = 0, enabled = false, inst = inst }
 	pcall(function()
 		p.action = tostring(inst.ActionText)
 		p.object = tostring(inst.ObjectText)
@@ -323,12 +343,17 @@ local function addPrompt(scan, inst)
 		p.enabled = inst.Enabled == true
 	end)
 	scan.prompts[#scan.prompts + 1] = p
+	if scan.promptSeen then scan.promptSeen[inst] = true end
+	return p
 end
 
 local function addClicker(scan, inst)
-	local c = { path = fullPath(inst), dist = 0 }
+	if scan.clickerSeen and scan.clickerSeen[inst] then return nil end
+	local c = { path = fullPath(inst), dist = 0, inst = inst }
 	pcall(function() c.dist = tonumber(inst.MaxActivationDistance) or 0 end)
 	scan.clickers[#scan.clickers + 1] = c
+	if scan.clickerSeen then scan.clickerSeen[inst] = true end
+	return c
 end
 
 local function addCheckScript(scan, path, name)
@@ -836,6 +861,39 @@ local function loadScanFromDisk()
 	return scan
 end
 
+local function computeDiff(prev, cur)
+	if not prev or not cur then return nil end
+	if tostring(prev.savedPlace or "") ~= tostring(game.PlaceId) then return nil end
+	local before, after = {}, {}
+	for _, r in ipairs(prev.remotes) do before[r.path] = r end
+	for _, r in ipairs(cur.remotes) do after[r.path] = r end
+	local added, removed, changes = {}, {}, {}
+	for path, r in pairs(after) do
+		local old = before[path]
+		if not old then
+			added[#added + 1] = r
+		else
+			local from = old.listeners or 0
+			local to = r.listeners or 0
+			if from ~= to then
+				changes[#changes + 1] = { path = path, from = from, to = to }
+			end
+		end
+	end
+	for path, r in pairs(before) do
+		if not after[path] then removed[#removed + 1] = r end
+	end
+	table.sort(added, function(a, b) return tostring(a.path) < tostring(b.path) end)
+	table.sort(removed, function(a, b) return tostring(a.path) < tostring(b.path) end)
+	table.sort(changes, function(a, b) return tostring(a.path) < tostring(b.path) end)
+	return {
+		added = added,
+		removed = removed,
+		changes = changes,
+		prevTime = tostring(prev.savedTime or "?"),
+	}
+end
+
 -- ============================================================
 -- 4. UI KIT
 -- ============================================================
@@ -887,7 +945,7 @@ end
 -- ============================================================
 local ui = {
 	tab = "scanner",
-	sendPick = { summary = true, bypass = true, remotes = true, interactions = true, checks = true },
+	sendPick = { summary = true, bypass = true, remotes = true, interactions = true, checks = true, diff = true },
 }
 local connections = {}
 local scanning = false
@@ -897,6 +955,8 @@ local dragging = false
 local dragStart = nil
 local dragOrigin = nil
 local spy = { active = false, calls = 0, index = nil, restore = nil }
+local watch = { active = false, running = false, found = 0 }
+local queueRefresh
 local openSheet
 local closeSheet
 local toggleSpy
@@ -911,6 +971,7 @@ local function track(conn)
 end
 
 local function destroyHub()
+	if watch.active then watch.active = false end
 	if spy.active then
 		if spy.restore then pcall(spy.restore) end
 		spy.restore = nil
@@ -1168,6 +1229,121 @@ toggleSpy = function()
 		startSpy()
 	end
 	refreshSpyButton()
+end
+
+-- ---- watch mode -----------------------------------------------------------
+local toggleWatch
+
+local function refreshWatchButton()
+	if not ui.watchBtn then return end
+	if watch.active then
+		ui.watchBtn.BackgroundColor3 = COLOR.green
+		ui.watchBtn.TextColor3 = COLOR.bg
+		ui.watchBtn.Text = "WATCH ON"
+	else
+		ui.watchBtn.BackgroundColor3 = COLOR.raised
+		ui.watchBtn.TextColor3 = COLOR.muted
+		ui.watchBtn.Text = "WATCH"
+	end
+end
+
+local function watchTick()
+	local scan = ui.scan
+	if not scan then return end
+	local ok, descendants = pcall(function() return game:GetDescendants() end)
+	if not ok or type(descendants) ~= "table" then return end
+	local added = 0
+	for i = 1, #descendants do
+		local inst = descendants[i]
+		local okC, class = pcall(function() return inst.ClassName end)
+		if okC and type(class) == "string" then
+			if REMOTE_TAG[class] then
+				if not (scan.remoteSeen and scan.remoteSeen[inst]) then
+					local rec = adoptRemote(scan, inst, class)
+					if rec then
+						rec.new = true
+						added = added + 1
+						log(("watch · new remote · [%s] %s"):format(class, rec.path), "amber")
+					end
+				end
+			elseif class == "ProximityPrompt" then
+				if not (scan.promptSeen and scan.promptSeen[inst]) then
+					local p = addPrompt(scan, inst)
+					if p then
+						added = added + 1
+						log(("watch · new prompt · %s"):format(tostring(p.path)), "amber")
+					end
+				end
+			elseif class == "ClickDetector" then
+				if not (scan.clickerSeen and scan.clickerSeen[inst]) then
+					local c = addClicker(scan, inst)
+					if c then
+						added = added + 1
+						log(("watch · new click detector · %s"):format(tostring(c.path)), "amber")
+					end
+				end
+			elseif class == "Script" or class == "LocalScript" or class == "ModuleScript" then
+				local okN, name = pcall(function() return tostring(inst.Name) end)
+				if okN and isCheckName(name) then
+					local path = fullPath(inst)
+					if not (scan.checkSeen and scan.checkSeen[path]) then
+						addCheckScript(scan, path, name)
+						added = added + 1
+						log(("watch · new check script · %s"):format(path), "amber")
+					end
+				end
+			end
+		end
+		if i % 4000 == 0 then task.wait() end
+	end
+	if added > 0 then
+		watch.found = watch.found + added
+		updateChips()
+		updateStats()
+		queueRefresh()
+		if ui.tab == "send" then renderSend() end
+	end
+end
+
+local function startWatch()
+	if watch.active then return end
+	if not ui.scan then
+		log("watch · no scan yet — press RESCAN first", "amber")
+		return
+	end
+	watch.active = true
+	watch.found = 0
+	log("watch on · checking every 4s for new remotes / prompts / checks", "green")
+	refreshWatchButton()
+	if watch.running then return end
+	watch.running = true
+	task.spawn(function()
+		while watch.active do
+			task.wait(4)
+			if watch.active then
+				local ok, err = pcall(watchTick)
+				if not ok then
+					log("watch error · " .. tostring(err), "red")
+				end
+			end
+		end
+		watch.running = false
+	end)
+end
+
+local function stopWatch()
+	if not watch.active then return end
+	watch.active = false
+	log(("watch off · %d new found"):format(watch.found), "muted")
+	refreshWatchButton()
+end
+
+toggleWatch = function()
+	if watch.active then
+		stopWatch()
+	else
+		startWatch()
+	end
 end
 
 -- ---- list rows ------------------------------------------------------------
@@ -1463,7 +1639,7 @@ local function refreshAll()
 end
 
 local refreshQueued = false
-local function queueRefresh()
+queueRefresh = function()
 	if refreshQueued then return end
 	refreshQueued = true
 	task.delay(0.35, function()
@@ -1478,7 +1654,7 @@ local function onRemoteAdded(inst)
 	local okC, class = pcall(function() return inst.ClassName end)
 	if not okC or type(class) ~= "string" or not REMOTE_TAG[class] then return end
 	if scan.remoteSeen and scan.remoteSeen[inst] then return end
-	local rec = addRemote(scan, inst, false, class)
+	local rec = adoptRemote(scan, inst, class)
 	if not rec then return end
 	rec.new = true
 	log(("new remote · [%s] %s"):format(class, rec.path), "amber")
@@ -1655,7 +1831,7 @@ loadOffer = function()
 end
 
 -- ---- send tab: what to send back -------------------------------------------
-local SEND_KEYS = { "summary", "bypass", "remotes", "interactions", "checks" }
+local SEND_KEYS = { "summary", "bypass", "remotes", "interactions", "checks", "diff" }
 
 local function getSendSection(key)
 	local scan = ui.scan
@@ -1790,7 +1966,50 @@ local function getSendSection(key)
 		}
 	end
 
+	if key == "diff" then
+		local diff = scan.diff
+		if not diff then return nil end
+		local lines = {}
+		lines[#lines + 1] = ("=== VPZ HUB SEND · DIFF · vs saved scan (%s) ==="):format(tostring(diff.prevTime))
+		lines[#lines + 1] = ("new=%d  gone=%d  listeners_changed=%d"):format(#diff.added, #diff.removed, #diff.changes)
+		for i, r in ipairs(diff.added) do
+			if i > 80 then
+				lines[#lines + 1] = ("... +%d more new"):format(#diff.added - 80)
+				break
+			end
+			lines[#lines + 1] = ("[+ new] [%s] %s"):format(tostring(r.class), tostring(r.path))
+		end
+		for i, r in ipairs(diff.removed) do
+			if i > 80 then
+				lines[#lines + 1] = ("... +%d more gone"):format(#diff.removed - 80)
+				break
+			end
+			lines[#lines + 1] = ("[- gone] [%s] %s"):format(tostring(r.class), tostring(r.path))
+		end
+		for i, c in ipairs(diff.changes) do
+			if i > 80 then
+				lines[#lines + 1] = ("... +%d more changes"):format(#diff.changes - 80)
+				break
+			end
+			lines[#lines + 1] = ("[~ listeners] %s | %d -> %d"):format(tostring(c.path), c.from, c.to)
+		end
+		return {
+			key = key,
+			title = "DIFF",
+			why = "What changed since the saved scan: remotes that appeared, vanished or changed listener count.",
+			preview = ("+%d new · -%d gone · ~%d listener changes"):format(#diff.added, #diff.removed, #diff.changes),
+			lines = lines,
+		}
+	end
+
 	return nil
+end
+
+local function sectionAvailable(key)
+	local scan = ui.scan
+	if not scan then return false end
+	if key == "diff" then return scan.diff ~= nil end
+	return true
 end
 
 local function copySendSection(key)
@@ -1805,12 +2024,9 @@ local function copySendSection(key)
 	end
 end
 
-local function copySendSelected()
+local function buildSendPack()
 	local scan = ui.scan
-	if not scan then
-		log("send pack · no scan yet", "amber")
-		return
-	end
+	if not scan then return nil, 0 end
 	local out = {}
 	local picked = 0
 	for _, key in ipairs(SEND_KEYS) do
@@ -1825,12 +2041,21 @@ local function copySendSelected()
 			end
 		end
 	end
-	if picked == 0 then
+	if picked == 0 then return nil, 0 end
+	out[#out + 1] = "=== END VPZ SEND PACK ==="
+	return table.concat(out, "\n"), picked
+end
+
+local function copySendSelected()
+	if not ui.scan then
+		log("send pack · no scan yet", "amber")
+		return
+	end
+	local text, picked = buildSendPack()
+	if not text then
 		log("send pack · nothing ticked — tap a section first", "amber")
 		return
 	end
-	out[#out + 1] = "=== END VPZ SEND PACK ==="
-	local text = table.concat(out, "\n")
 	if copyText(text) then
 		log(("send pack copied · %d section%s · %s chars"):format(picked, picked == 1 and "" or "s", fmt(#text)), "green")
 	else
@@ -1845,13 +2070,116 @@ local function copySendSelected()
 	end
 end
 
+-- ---- webhook ---------------------------------------------------------------
+local HOOK_FILE = "vpz_webhook.txt"
+
+local function setHookStatus(text, color)
+	if not ui.hookStatus then return end
+	ui.hookStatus.Text = tostring(text or "")
+	ui.hookStatus.TextColor3 = color or COLOR.muted
+end
+
+local function jsonEscape(s)
+	local out = tostring(s or "")
+	out = out:gsub("\\", "\\\\")
+	out = out:gsub('"', '\\"')
+	out = out:gsub("\n", "\\n")
+	out = out:gsub("\r", "")
+	out = out:gsub("\t", "\\t")
+	return out
+end
+
+local function httpPost(url, body, contentType)
+	local payload = {
+		Url = url,
+		Method = "POST",
+		Body = body,
+		Headers = { ["Content-Type"] = contentType or "text/plain" },
+	}
+	local requestFn = getFn("request") or getFn("http_request")
+	if requestFn then
+		local ok, res = pcall(requestFn, payload)
+		if ok and type(res) == "table" then return res end
+	end
+	local synLib = GENV.syn or _G.syn
+	if type(synLib) == "table" and type(synLib.request) == "function" then
+		local ok, res = pcall(synLib.request, payload)
+		if ok and type(res) == "table" then return res end
+	end
+	local httpLib = GENV.http or _G.http
+	if type(httpLib) == "table" and type(httpLib.request) == "function" then
+		local ok, res = pcall(httpLib.request, payload)
+		if ok and type(res) == "table" then return res end
+	end
+	return nil
+end
+
+local function webhookSend()
+	local url = ""
+	if ui.hookBox then url = tostring(ui.hookBox.Text or "") end
+	url = url:gsub("^%s+", ""):gsub("%s+$", "")
+	if url == "" then
+		setHookStatus("no url", COLOR.amber)
+		log("webhook · paste a webhook url first", "amber")
+		return
+	end
+	if url:sub(1, 8) ~= "https://" and url:sub(1, 7) ~= "http://" then
+		setHookStatus("bad url", COLOR.red)
+		log("webhook · url must start with https://", "red")
+		return
+	end
+	local text, picked = buildSendPack()
+	if not text then
+		setHookStatus("nothing ticked", COLOR.amber)
+		log("webhook · nothing ticked", "amber")
+		return
+	end
+	if type(writefile) == "function" then
+		pcall(writefile, HOOK_FILE, url)
+	end
+	local body = text
+	local ctype = "text/plain"
+	if url:lower():find("discord", 1, true) then
+		local content = text
+		if #content > 1900 then
+			content = content:sub(1, 1900) .. "\n… (truncated)"
+		end
+		body = '{"content": "```\\n' .. jsonEscape(content) .. '\\n```"}'
+		ctype = "application/json"
+	end
+	setHookStatus("sending…", COLOR.muted)
+	log(("webhook · posting %d section%s · %s chars"):format(picked, picked == 1 and "" or "s", fmt(#body)), "cyan")
+	task.spawn(function()
+		local res = httpPost(url, body, ctype)
+		if not res then
+			setHookStatus("request missing", COLOR.red)
+			log("webhook · request() is not available in this executor", "red")
+			return
+		end
+		local code = tonumber(res.StatusCode or res.Status or 0) or 0
+		local msg = tostring(res.StatusMessage or res.Status or "")
+		local ok = code >= 200 and code < 300
+		setHookStatus((ok and "HTTP " or "fail ") .. tostring(code), ok and COLOR.green or COLOR.red)
+		log(("webhook · %s %s · %s"):format(tostring(code), msg, ok and "ok" or "failed"), ok and "green" or "red")
+		if ui.hookSend then
+			ui.hookSend.Text = ok and "SENT" or "FAIL"
+			task.delay(1.4, function()
+				if ui.hookSend then ui.hookSend.Text = "SEND" end
+			end)
+		end
+	end)
+end
+
 refreshSendBar = function()
 	if not ui.sendLabel then return end
-	local picked = 0
+	local total, picked = 0, 0
 	for _, key in ipairs(SEND_KEYS) do
-		if ui.sendPick[key] ~= false then picked = picked + 1 end
+		if sectionAvailable(key) then
+			total = total + 1
+			if ui.sendPick[key] ~= false then picked = picked + 1 end
+		end
 	end
-	ui.sendLabel.Text = ("%d of %d sections ticked"):format(picked, #SEND_KEYS)
+	ui.sendLabel.Text = ("%d of %d sections ticked"):format(picked, total)
 end
 
 local function addSendCard(section, order)
@@ -1985,10 +2313,12 @@ renderSend = function()
 		end
 	else
 		for _, key in ipairs(SEND_KEYS) do
-			local section = getSendSection(key)
-			if section then
-				order = order + 1
-				addSendCard(section, order)
+			if sectionAvailable(key) then
+				local section = getSendSection(key)
+				if section then
+					order = order + 1
+					addSendCard(section, order)
+				end
 			end
 		end
 	end
@@ -2024,6 +2354,7 @@ end
 local function startScan()
 	if scanning then return end
 	scanning = true
+	local previous = loadScanFromDisk()
 	local scan = newScan()
 	ui.scan = scan
 	ui.offer = nil
@@ -2044,6 +2375,10 @@ local function startScan()
 		if ok then
 			setStatus("COMPLETE", "green")
 			log(("scan done · %s · %d remotes · %d bypass"):format(fmtSec(scan.elapsed), #scan.remotes, countGood(scan)), "green")
+			scan.diff = computeDiff(previous, scan)
+			if scan.diff then
+				log(("diff · %d new · %d gone · %d listener changes"):format(#scan.diff.added, #scan.diff.removed, #scan.diff.changes), "amber")
+			end
 			if saveScanToDisk(scan) then
 				log("scan saved · " .. SAVE_FILE, "dim")
 			end
@@ -2387,16 +2722,65 @@ local function buildUI()
 	ui.sendList = sendList
 	ui.updateSendCanvas = autoCanvas(sendList, sendLayout)
 
-	local sendBar = new("Frame", {
+	local hookRow = new("Frame", {
 		Parent = sendView, BackgroundTransparency = 1,
 		Position = UDim2.fromOffset(0, SEND_LIST_H + 4),
+		Size = UDim2.fromOffset(BASE_W, SEND_HOOK_H),
+	})
+
+	local hookBox = new("TextBox", {
+		Parent = hookRow,
+		Position = UDim2.fromOffset(10, 4),
+		Size = UDim2.fromOffset(198, 34),
+		BackgroundTransparency = 0, BorderSizePixel = 0,
+		BackgroundColor3 = COLOR.surface,
+		Font = Enum.Font.Code, TextSize = 10,
+		PlaceholderText = "webhook url",
+		PlaceholderColor3 = COLOR.dim,
+		ClearTextOnFocus = false,
+		Text = "", TextColor3 = COLOR.text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	})
+	corner(hookBox, 8)
+	stroke(hookBox, COLOR.line, 1)
+	ui.hookBox = hookBox
+
+	local hookSend = new("TextButton", {
+		Parent = hookRow,
+		Position = UDim2.fromOffset(214, 4),
+		Size = UDim2.fromOffset(76, 34),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.accent,
+		Font = Enum.Font.GothamBold, TextSize = 11, Text = "SEND",
+		TextColor3 = COLOR.bg,
+	})
+	corner(hookSend, 8)
+	hookSend.Activated:Connect(function() webhookSend() end)
+	ui.hookSend = hookSend
+
+	local hookStatus = new("TextLabel", {
+		Parent = hookRow, BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -10, 0.5, 0),
+		Size = UDim2.fromOffset(104, 16),
+		Font = Enum.Font.Code, TextSize = 9, Text = "",
+		TextXAlignment = Enum.TextXAlignment.Right,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = COLOR.muted,
+	})
+	ui.hookStatus = hookStatus
+
+	local sendBar = new("Frame", {
+		Parent = sendView, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(0, SEND_LIST_H + SEND_HOOK_H + 8),
 		Size = UDim2.fromOffset(BASE_W, SEND_BAR_H),
 	})
 
 	local sendCopyAll = new("TextButton", {
 		Parent = sendBar,
 		Position = UDim2.fromOffset(10, 5),
-		Size = UDim2.fromOffset(170, 38),
+		Size = UDim2.fromOffset(170, 34),
 		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
 		BackgroundColor3 = COLOR.cyan,
 		Font = Enum.Font.GothamBold, TextSize = 12, Text = "COPY SELECTED",
@@ -2472,6 +2856,21 @@ local function buildUI()
 	stroke(spyBtn, COLOR.line, 1)
 	spyBtn.Activated:Connect(function() toggleSpy() end)
 	ui.spyBtn = spyBtn
+
+	local watchBtn = new("TextButton", {
+		Parent = console,
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -136, 0, 12),
+		Size = UDim2.fromOffset(58, 22),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.raised,
+		Font = Enum.Font.GothamSemibold, TextSize = 9, Text = "WATCH",
+		TextColor3 = COLOR.muted,
+	})
+	corner(watchBtn, 6)
+	stroke(watchBtn, COLOR.line, 1)
+	watchBtn.Activated:Connect(function() toggleWatch() end)
+	ui.watchBtn = watchBtn
 
 	local copyBtn = new("TextButton", {
 		Parent = console,
@@ -2657,6 +3056,7 @@ local function buildUI()
 
 	setTab("scanner")
 	refreshSpyButton()
+	refreshWatchButton()
 	setLive(false)
 	setWindowVisible(true)
 end
@@ -2719,6 +3119,13 @@ local function boot()
 	buildUI()
 	fitWindow()
 	startInput()
+
+	if type(readfile) == "function" and ui.hookBox then
+		local okHook, savedHook = pcall(readfile, HOOK_FILE)
+		if okHook and type(savedHook) == "string" then
+			ui.hookBox.Text = tostring(savedHook):gsub("%s+$", "")
+		end
+	end
 
 	api = {
 		show = function() setWindowVisible(true) end,
