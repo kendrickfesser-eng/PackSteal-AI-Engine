@@ -146,8 +146,9 @@ end
 -- comments, and stops the right-hand side at the end of the statement.
 -- ------------------------------------------------------------------
 local RHS_STOP_WORDS = {
-	end = true, else = true, elseif = true, until = true, then = true,
-	do = true, local = true, return = true, function = true, if = true,
+	["end"] = true, ["else"] = true, ["elseif"] = true, ["until"] = true,
+	["then"] = true, ["do"] = true, ["local"] = true, ["return"] = true,
+	["function"] = true, ["if"] = true,
 }
 
 local function rewriteCompound(src)
