@@ -185,11 +185,17 @@ learned reliability correlates with real outcomes.
   short COPIED flash on the card.
 * **Saved scan** — each scan is written to `vpz_last_scan.txt`; on the next launch
   a SAVED SCAN card offers to reload it (rows marked SAVED; firing needs RESCAN).
-* **SEND tab** — second tab for what to send back: tickable sections SUMMARY,
-  BYPASS, REMOTES, INTERACTIONS, CHECKS + HOT and DIFF (when a saved scan for
-  the same place is on disk), each with a one-line reason, a preview of what is
-  inside and its own COPY; COPY SELECTED copies every ticked section into one
-  send pack.
+* **BYPASS tab** — third tab: 15 plain-word detectors (script source, arg
+  templates, fire-only remotes, client stats, bypass score, admin UIs, admin
+  tools, attributes, cash values, nil objects, namecall hooks, cold remotes,
+  unreliable remotes, safe zones, key strings). An intro explains the dots and
+  how they read; every card has its COPY and COPY ALL packs the whole bypass
+  report.
+* **SEND tab** — second tab for what to send the AI, best first: 1 FIRST
+  (summary), 2 OP (top targets), 3 BEST (bypass detectors), 4-5 HIGH (bypass,
+  remotes), 6 GOOD (checks + hot), 7-8 OK (interactions, diff) — tickable,
+  each with a one-line reason, a preview and its own COPY; COPY SELECTED packs
+  every ticked section into one send pack.
 * **Webhook SEND** — a webhook URL box in the SEND tab posts the ticked send
   pack with the executor `request()` (Discord URLs are sent as JSON content);
   the HTTP code / status shows next to it and the URL is saved to

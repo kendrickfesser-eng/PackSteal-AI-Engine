@@ -21,9 +21,14 @@
 	Console: _G.VPZ.show() / hide() / toggle() / rescan() / copy() / report()
 
 	SEND tab:
-	  • Tickable sections to copy back — SUMMARY, BYPASS, REMOTES,
-	    INTERACTIONS, CHECKS + HOT and DIFF (vs the saved scan) — each with
-	    its own COPY, plus COPY SELECTED and a webhook SEND box.
+	  • Priority list to send the AI, best first — 1 FIRST summary, 2 OP top
+	    targets, 3 BEST bypass detectors, 4-5 HIGH bypass / remotes,
+	    6 GOOD checks, 7-8 OK interactions / diff — tickable, each COPY,
+	    COPY SELECTED packs them, plus a webhook SEND box.
+	BYPASS tab:
+	  • 15 plain-word detectors with an intro — source, templates, fire-only,
+	    stats, score, admin UIs, tools, attributes, values, nil, hooks, cold,
+	    unreliable, zones, keys — every card COPY, COPY ALL for the report.
 	Watch + spy: WATCH re-checks every 4s for new remotes / prompts / checks;
 	SPY streams FireServer / InvokeServer calls into the console.
 ]]
@@ -64,6 +69,8 @@ local SEND_H = CONSOLE_Y - SEND_Y - 4
 local SEND_BAR_H = 44
 local SEND_HOOK_H = 42
 local SEND_LIST_H = SEND_H - SEND_BAR_H - SEND_HOOK_H - 8
+local BYP_BAR_H = 44
+local BYP_LIST_H = SEND_H - BYP_BAR_H - 8
 
 -- ============================================================
 -- 2. ENVIRONMENT — executor-safe helpers
@@ -200,6 +207,12 @@ local function newScan()
 		checkScripts = {},
 		checkSeen = {},
 		bypass = {},
+		bp = {},
+		tree = nil,
+		scriptList = {},
+		valueList = {},
+		guiList = {},
+		coldDone = false,
 		touches = 0,
 		nodes = 0,
 		extraNodes = 0,
@@ -234,6 +247,79 @@ end
 
 local function isInteresting(r)
 	return r.hot == true or r.outside == true or (r.listeners or 0) > 0
+end
+
+local function isFireOnly(r)
+	if r.class ~= "RemoteEvent" and r.class ~= "RemoteFunction" and r.class ~= "UnreliableRemoteEvent" then return false end
+	return (r.listeners or 0) == 0
+end
+
+-- argument templates learned from the spy and from the fire sheet
+local templates = {}
+
+local function tmplKey(k)
+	if type(k) == "string" and k:match("^[%a_][%w_]*$") then return k end
+	return "[" .. string.format("%q", tostring(k)) .. "]"
+end
+
+local function templateFromPack(pack)
+	local n = pack.n or #pack
+	if n == 0 then return "" end
+	local parts = {}
+	for i = 1, math.min(n, 6) do
+		local v = pack[i]
+		local t = type(v)
+		if t == "string" then
+			local s = tostring(v)
+			if #s > 24 then s = s:sub(1, 24) .. "…" end
+			parts[i] = string.format("%q", s)
+		elseif t == "number" or t == "boolean" then
+			parts[i] = tostring(v)
+		elseif t == "table" then
+			local keys = {}
+			local count = 0
+			for k, val in pairs(v) do
+				count = count + 1
+				if count <= 8 then
+					local vt = type(val)
+					if vt == "number" or vt == "boolean" then
+						keys[#keys + 1] = tmplKey(k) .. " = " .. tostring(val)
+					elseif vt == "string" then
+						local s = tostring(val)
+						if #s > 12 then s = s:sub(1, 12) .. "…" end
+						keys[#keys + 1] = tmplKey(k) .. " = " .. string.format("%q", s)
+					else
+						keys[#keys + 1] = tmplKey(k) .. " = nil"
+					end
+				end
+			end
+			parts[i] = "{" .. table.concat(keys, ", ") .. "}"
+		else
+			parts[i] = "nil"
+		end
+	end
+	if n > 6 then parts[#parts + 1] = "…" end
+	return table.concat(parts, ", ")
+end
+
+local function templateFromArgs(args)
+	local pack = { n = #args }
+	for i = 1, #args do pack[i] = args[i] end
+	return templateFromPack(pack)
+end
+
+local function scoreRemote(scan, r)
+	local s = 0
+	if r.hot then s = s + 3 end
+	if r.outside then s = s + 4 end
+	if isFireOnly(r) then s = s + 2 end
+	if r.class == "UnreliableRemoteEvent" then s = s + 2 end
+	if r.template and tostring(r.template):find("{", 1, true) then s = s + 2 end
+	if (r.listeners or 0) > 0 then s = s + 1 end
+	if #(scan.checkScripts or {}) > 0 then s = s + 1 end
+	if hasFn("hookmetamethod") then s = s + 1 end
+	if hasFn("fireproximityprompt") then s = s + 1 end
+	return s
 end
 
 local function fullPath(inst)
@@ -404,6 +490,7 @@ local function scanTree(scan, log)
 		end
 	end
 	scan.nodes = #descendants
+	scan.tree = descendants
 	for i = 1, #descendants do
 		local inst = descendants[i]
 		local okC, class = pcall(function() return inst.ClassName end)
@@ -420,6 +507,17 @@ local function scanTree(scan, log)
 				local okN, name = pcall(function() return tostring(inst.Name) end)
 				if okN and isCheckName(name) then
 					addCheckScript(scan, fullPath(inst), name)
+				end
+				if scan.scriptList and #scan.scriptList < 300 then
+					scan.scriptList[#scan.scriptList + 1] = inst
+				end
+			elseif class == "ScreenGui" then
+				if scan.guiList and #scan.guiList < 120 then
+					scan.guiList[#scan.guiList + 1] = inst
+				end
+			elseif class == "IntValue" or class == "NumberValue" or class == "StringValue" or class == "BoolValue" then
+				if scan.valueList and #scan.valueList < 500 then
+					scan.valueList[#scan.valueList + 1] = inst
 				end
 			end
 		end
@@ -643,6 +741,535 @@ local function probeFunctions(scan, log)
 	end
 end
 
+-- ---- bypass detectors (15 plain-word checks for the BYPASS tab) -------------
+local function pushDetector(scan, key, title, how, state, summary, lines)
+	scan.bp[#scan.bp + 1] = {
+		key = key,
+		title = title,
+		how = how,
+		state = state or "info",
+		summary = summary or "",
+		lines = lines or {},
+	}
+end
+
+local SOURCE_WORDS = {
+	"position", "magnitude", "distance", "speed", "walkspeed", "jumppower",
+	"cframe", "teleport", "kick", "ban", "detect", "exploit", "raycast",
+	"heartbeat", "renderstepped", "anti", "admin",
+}
+
+local function runSourceScan(scan, log)
+	local how = "Reads the code of scripts that look like checks and anti-cheat and looks for lines about speed, teleport, position, kick and similar. A hit means that script is probably watching you."
+	local decomp = getFn("decompile")
+	if not decomp then
+		pushDetector(scan, "source", "CHECK SCRIPT SOURCE", how, "off",
+			"decompile() is missing — script source cannot be read", {})
+		return
+	end
+	local tree = scan.tree or {}
+	local gui = scan.guiList or {}
+	local lines, hits, unread, scanned = {}, 0, 0, 0
+	for _, g in ipairs(gui) do
+		local okP, gn = pcall(function() return tostring(g.Name) end)
+		if okP and isCheckName(gn) then
+			local okG, gd = pcall(function() return g:GetDescendants() end)
+			if okG and type(gd) == "table" then
+				for i = 1, math.min(#gd, 80) do
+					local okD, cls = pcall(function() return gd[i].ClassName end)
+					if okD and (cls == "LocalScript" or cls == "ModuleScript" or cls == "Script") then
+						scan.scriptList[#scan.scriptList + 1] = gd[i]
+					end
+				end
+			end
+		end
+	end
+	local list = scan.scriptList or {}
+	local total = math.min(#list, 120)
+	for i = 1, total do
+		local inst = list[i]
+		local okS, src = pcall(decomp, inst)
+		if not okS or type(src) ~= "string" or #src == 0 then
+			unread = unread + 1
+		elseif #src <= 80000 then
+			scanned = scanned + 1
+			local lower = src:lower()
+			local any = false
+			for _, w in ipairs(SOURCE_WORDS) do
+				if lower:find(w, 1, true) then any = true break end
+			end
+			if any then
+				local path = fullPath(inst)
+				local n = 0
+				for line in (src .. "\n"):gmatch("([^\n]*)\n") do
+					n = n + 1
+					if hits < 40 then
+						local ll = line:lower()
+						for _, w in ipairs(SOURCE_WORDS) do
+							if ll:find(w, 1, true) then
+								hits = hits + 1
+								local shown = tostring(line):gsub("^%s+", "")
+								if #shown > 110 then shown = shown:sub(1, 110) .. "…" end
+								lines[#lines + 1] = ("%s:%d — %s"):format(path, n, shown)
+								break
+							end
+						end
+					end
+				end
+			end
+		end
+		if i % 10 == 0 then task.wait() end
+	end
+	if unread > 0 then
+		lines[#lines + 1] = ("unreadable scripts: %d"):format(unread)
+	end
+	pushDetector(scan, "source", "CHECK SCRIPT SOURCE", how, hits > 0 and "on" or "info",
+		("%d keyword hits in %d scripts · %d unreadable"):format(hits, scanned, unread), lines)
+	if log then log(("source scan · %d hits in %d scripts"):format(hits, scanned), hits > 0 and "amber" or "muted") end
+end
+
+local function runTemplateScan(scan, log)
+	local how = "Watches the arguments the game really sends (from SPY and your own fires) and keeps the shape: numbers, strings, tables and table keys. Edit that template and fire again to test the server."
+	local lines, withTpl, withTable = {}, 0, 0
+	for _, r in ipairs(scan.remotes) do
+		local tpl = r.template or templates[r.path]
+		if tpl and tpl ~= "" then
+			r.template = tpl
+			withTpl = withTpl + 1
+			if tostring(tpl):find("{", 1, true) then
+				withTable = withTable + 1
+				if #lines < 12 then
+					lines[#lines + 1] = ("%s  →  %s"):format(tostring(r.path), tpl)
+				end
+			end
+		end
+	end
+	pushDetector(scan, "templates", "REMOTE ARG TEMPLATES", how, withTable > 0 and "on" or "info",
+		("%d templates learned · %d with table args"):format(withTpl, withTable), lines)
+end
+
+local function runFireOnlyScan(scan, log)
+	local how = "Remotes the client never listens to (no OnClientEvent handler). You can fire them and nothing on your screen reacts, so they are the safest to test."
+	local lines, count = {}, 0
+	for _, r in ipairs(scan.remotes) do
+		if isFireOnly(r) then
+			count = count + 1
+			r.fireOnly = true
+			if #lines < 15 then
+				lines[#lines + 1] = ("[%s] %s"):format(r.class, r.path)
+			end
+		end
+	end
+	scan.fireOnlyCount = count
+	pushDetector(scan, "fireonly", "FIRE-ONLY REMOTES", how, count > 0 and "on" or "info",
+		count > 0 and ("%d remotes with zero client listeners"):format(count) or "every remote has a client listener", lines)
+	if log then log(("fire-only · %d remotes with no client listener"):format(count), count > 0 and "amber" or "muted") end
+end
+
+local function runStatsAudit(scan, log)
+	local how = "Shows the numbers a hidden-property trick can change without the server noticing: speed, jump, health, gravity and camera field of view."
+	local lines = {}
+	local hasSet = hasFn("sethiddenproperty")
+	local function addLine(name, value, def)
+		local extra = ""
+		if def ~= nil and value ~= nil and tostring(value) ~= tostring(def) then
+			extra = " (default " .. tostring(def) .. ")"
+		end
+		lines[#lines + 1] = ("%s = %s%s"):format(name, tostring(value), extra)
+	end
+	local h = localHumanoid()
+	if h then
+		addLine("WalkSpeed", h.WalkSpeed, 16)
+		addLine("JumpPower", h.JumpPower, 50)
+		addLine("JumpHeight", h.JumpHeight, 7.2)
+		addLine("Health", h.Health, h.MaxHealth)
+		addLine("MaxHealth", h.MaxHealth, 100)
+		addLine("HipHeight", h.HipHeight, 2)
+	else
+		lines[#lines + 1] = "no character — humanoid values skipped"
+	end
+	pcall(function() lines[#lines + 1] = ("Gravity = %s (default 196.2)"):format(tostring(workspace.Gravity)) end)
+	pcall(function()
+		local cam = workspace.CurrentCamera
+		if cam then lines[#lines + 1] = ("FieldOfView = %s (default 70)"):format(tostring(cam.FieldOfView)) end
+	end)
+	lines[#lines + 1] = "sethiddenproperty: " .. (hasSet and "ready — values can be written hidden" or "missing — plain writes only")
+	pushDetector(scan, "stats", "CLIENT STATS", how, hasSet and "on" or "info",
+		("8 values · sethiddenproperty %s"):format(hasSet and "ready" or "missing"), lines)
+end
+
+local function runAdminUiScan(scan, log)
+	local how = "Looks in PlayerGui for screens named admin, panel, debug, tools or command. An admin panel that is already on your client can often be opened and used."
+	local lines, count = {}, 0
+	local seen = {}
+	local words = { "admin", "panel", "debug", "dev", "tools", "command", "staff" }
+	local function match(name)
+		local lower = tostring(name or ""):lower()
+		for _, w in ipairs(words) do
+			if lower:find(w, 1, true) then return w end
+		end
+		return nil
+	end
+	for _, gui in ipairs(scan.guiList or {}) do
+		local okN, gname = pcall(function() return tostring(gui.Name) end)
+		if okN then
+			local hit = match(gname)
+			local childHits = {}
+			local okK, kids = pcall(function() return gui:GetDescendants() end)
+			if okK and type(kids) == "table" then
+				for j = 1, #kids do
+					if #childHits < 4 then
+						local okK2, kname = pcall(function() return tostring(kids[j].Name) end)
+						if okK2 and match(kname) then
+							childHits[#childHits + 1] = kname
+						end
+					end
+				end
+			end
+			if hit or #childHits > 0 then
+				local path = fullPath(gui)
+				if not seen[path] then
+					seen[path] = true
+					count = count + 1
+					if count <= 10 then
+						lines[#lines + 1] = ("%s%s"):format(path, #childHits > 0 and (" · " .. table.concat(childHits, ", ")) or "")
+					end
+				end
+			end
+		end
+	end
+	pushDetector(scan, "adminui", "ADMIN UIs", how, count > 0 and "on" or "info",
+		count > 0 and ("%d admin-looking screens found"):format(count) or "no admin-looking screens in PlayerGui", lines)
+	if count > 0 and log then log(("admin UI · %s"):format(tostring(lines[1] or "?")), "amber") end
+end
+
+local function runAdminToolScan(scan, log)
+	local how = "Looks for tools in your Backpack or on your character named admin, ban hammer, god, owner or vip — a local equip can often use them."
+	local words = { "admin", "ban", "kick", "hammer", "god", "owner", "vip" }
+	local lines, count = {}, 0
+	local seen = {}
+	local boxes = {}
+	pcall(function() if LP and LP.Backpack then boxes[#boxes + 1] = LP.Backpack end end)
+	pcall(function() if LP and LP.StarterGear then boxes[#boxes + 1] = LP.StarterGear end end)
+	pcall(function() if LP and LP.Character then boxes[#boxes + 1] = LP.Character end end)
+	for _, box in ipairs(boxes) do
+		local okK, kids = pcall(function() return box:GetDescendants() end)
+		if okK and type(kids) == "table" then
+			for i = 1, #kids do
+				local t = kids[i]
+				local okC, cls = pcall(function() return t.ClassName end)
+				if okC and cls == "Tool" then
+					local okN, name = pcall(function() return tostring(t.Name) end)
+					if okN then
+						local lower = name:lower()
+						local hit = nil
+						for _, w in ipairs(words) do
+							if lower:find(w, 1, true) then hit = w break end
+						end
+						if hit then
+							local path = fullPath(t)
+							if not seen[path] then
+								seen[path] = true
+								count = count + 1
+								if count <= 10 then
+									lines[#lines + 1] = ("%s · %s"):format(path, hit)
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	if count > 0 then
+		lines[#lines + 1] = "equip locally: Humanoid:EquipTool(tool)"
+	end
+	pushDetector(scan, "admintools", "ADMIN TOOLS", how, count > 0 and "on" or "info",
+		count > 0 and ("%d admin-looking tools found"):format(count) or "no admin-looking tools in the backpack", lines)
+end
+
+local function runAttributeScan(scan, log)
+	local how = "Lists Admin / Owner / Rank / VIP and similar attributes on you, your character and your UI — values the game may trust from the client."
+	local words = { "admin", "owner", "rank", "level", "cash", "coins", "vip", "donator", "staff" }
+	local lines, count = {}, 0
+	local targets = {}
+	pcall(function() targets[#targets + 1] = LP end)
+	pcall(function() if LP.Character then targets[#targets + 1] = LP.Character end end)
+	local h = localHumanoid()
+	if h then targets[#targets + 1] = h end
+	pcall(function()
+		local char = LP.Character
+		if char then
+			local root = char:FindFirstChild("HumanoidRootPart")
+			if root then targets[#targets + 1] = root end
+		end
+	end)
+	pcall(function()
+		local pg = LP:FindFirstChild("PlayerGui")
+		if pg then targets[#targets + 1] = pg end
+	end)
+	for _, inst in ipairs(targets) do
+		local okA, attrs = pcall(function() return inst:GetAttributes() end)
+		if okA and type(attrs) == "table" then
+			for key, value in pairs(attrs) do
+				local lower = tostring(key):lower()
+				for _, w in ipairs(words) do
+					if lower:find(w, 1, true) then
+						count = count + 1
+						if count <= 8 then
+							local instName = "?"
+							pcall(function() instName = tostring(inst.Name) end)
+							lines[#lines + 1] = ("%s.%s = %s"):format(instName, tostring(key), tostring(value))
+						end
+						break
+					end
+				end
+			end
+		end
+	end
+	pushDetector(scan, "attributes", "PLAYER ATTRIBUTES", how, count > 0 and "on" or "info",
+		count > 0 and ("%d trusted-looking attributes"):format(count) or "no admin-looking attributes", lines)
+end
+
+local function runValueScan(scan, log)
+	local how = "Lists numbers and strings named Cash, Coins, Money, Gems, Wins or Level — values the client can see and often change locally."
+	local words = { "cash", "coins", "money", "gems", "wins", "level", "streak", "rebirt", "tokens" }
+	local lines, count = {}, 0
+	for _, v in ipairs(scan.valueList or {}) do
+		local okN, name = pcall(function() return tostring(v.Name) end)
+		if okN then
+			local lower = name:lower()
+			local hit = nil
+			for _, w in ipairs(words) do
+				if lower:find(w, 1, true) then hit = w break end
+			end
+			if hit then
+				count = count + 1
+				if count <= 12 then
+					local okV, val = pcall(function() return tostring(v.Value) end)
+					lines[#lines + 1] = ("%s = %s · %s"):format(name, okV and val or "?", fullPath(v))
+				end
+			end
+		end
+	end
+	pushDetector(scan, "values", "CASH / COIN VALUES", how, count > 0 and "on" or "info",
+		count > 0 and ("%d cash-like value objects"):format(count) or "no cash-like value objects", lines)
+end
+
+local function runNilScan(scan, log)
+	local how = "Uses getnilinstances() to find prompts, click detectors and remotes that exist in memory but were removed from the game tree — leftovers that may still work."
+	local fetch = getFn("getnilinstances")
+	if not fetch then
+		pushDetector(scan, "nilscan", "HIDDEN (NIL) OBJECTS", how, "off",
+			"getnilinstances() is missing in this executor", {})
+		return
+	end
+	local ok, list = pcall(fetch)
+	if not ok or type(list) ~= "table" then
+		pushDetector(scan, "nilscan", "HIDDEN (NIL) OBJECTS", how, "off", "getnilinstances() failed", {})
+		return
+	end
+	local classes = {
+		ProximityPrompt = true, ClickDetector = true, RemoteEvent = true,
+		RemoteFunction = true, UnreliableRemoteEvent = true, ModuleScript = true,
+	}
+	local lines, count = {}, 0
+	for i = 1, #list do
+		local inst = list[i]
+		local okC, cls = pcall(function() return inst.ClassName end)
+		if okC and classes[cls] then
+			local inside = false
+			pcall(function() inside = inst:IsDescendantOf(game) == true end)
+			if not inside then
+				count = count + 1
+				if count <= 20 then
+					local name = "?"
+					pcall(function() name = tostring(inst.Name) end)
+					local lower = name:lower()
+					local flag = ""
+					if lower:find("dev", 1, true) or lower:find("test", 1, true) or lower:find("admin", 1, true) then
+						flag = " · suspicious name"
+					end
+					lines[#lines + 1] = ("[%s] %s%s"):format(cls, name, flag)
+				end
+			end
+		end
+		if i % 4000 == 0 then task.wait() end
+	end
+	scan.nilCount = count
+	pushDetector(scan, "nilscan", "HIDDEN (NIL) OBJECTS", how, count > 0 and "on" or "info",
+		count > 0 and ("%d objects outside the game tree"):format(count) or "nothing hidden outside the tree", lines)
+end
+
+local function runHookProbe(scan, log)
+	local how = "Briefly wraps __namecall and makes three harmless calls. If a call slips past the wrapper, the game (or another script) already hooked namecall."
+	local hookMM = getFn("hookmetamethod")
+	local getNCM = getFn("getnamecallmethod")
+	if not hookMM or not getNCM then
+		pushDetector(scan, "hooks", "NAMECALL HOOKS", how, "off", "hookmetamethod is missing — cannot probe", {})
+		return
+	end
+	local calls = { 0 }
+	local old
+	local wrapper = function(self, ...)
+		local okM = pcall(getNCM)
+		if okM then calls[1] = calls[1] + 1 end
+		return old(self, ...)
+	end
+	local newc = getFn("newcclosure")
+	if newc then
+		local okW, w = pcall(newc, wrapper)
+		if okW and type(w) == "function" then wrapper = w end
+	end
+	local okH, original = pcall(hookMM, game, "__namecall", wrapper)
+	if not okH or type(original) ~= "function" then
+		pushDetector(scan, "hooks", "NAMECALL HOOKS", how, "off", "hookmetamethod failed", {})
+		return
+	end
+	old = original
+	local missed = {}
+	local function probe(label, fn)
+		local before = calls[1]
+		local okP = pcall(fn)
+		if okP and calls[1] == before then missed[#missed + 1] = label end
+	end
+	probe("game:IsA", function() return game:IsA("DataModel") end)
+	probe("game:GetService", function() return game:GetService("Players") end)
+	probe("Player.Name", function() return LP.Name end)
+	pcall(hookMM, game, "__namecall", old)
+	local lines = { ("hooked calls seen: %d of 3"):format(calls[1]) }
+	if #missed > 0 then
+		lines[#lines + 1] = "missed by the hook: " .. table.concat(missed, ", ")
+	end
+	pushDetector(scan, "hooks", "NAMECALL HOOKS", how, #missed == 0 and "on" or "off",
+		#missed == 0 and "no game hooks — all 3 calls passed through" or ("game hook on " .. table.concat(missed, ", ")), lines)
+end
+
+local function runUnreliableScan(scan, log)
+	local how = "UnreliableRemoteEvent remotes can drop or reorder calls, so firing them in a fast loop is the easiest flood / spam bypass."
+	local lines, count = {}, 0
+	for _, r in ipairs(scan.remotes) do
+		if r.class == "UnreliableRemoteEvent" then
+			count = count + 1
+			r.unreliable = true
+			if count <= 10 then lines[#lines + 1] = tostring(r.path) end
+		end
+	end
+	scan.unreliableCount = count
+	pushDetector(scan, "unreliable", "UNRELIABLE REMOTES", how, count > 0 and "on" or "info",
+		count > 0 and ("%d UnreliableRemoteEvent remotes"):format(count) or "no UnreliableRemoteEvent in this game", lines)
+end
+
+local function runSafeZoneScan(scan, log)
+	local how = "Finds parts and folders named safe, zone, lobby, spawn, protect or barrier — where the game says you are safe or where you appear."
+	local words = { "safe", "zone", "lobby", "spawn", "protect", "barrier" }
+	local lines, count = {}, 0
+	local tree = scan.tree or {}
+	for i = 1, #tree do
+		local inst = tree[i]
+		local okN, name = pcall(function() return tostring(inst.Name) end)
+		if okN and #name >= 4 then
+			local lower = name:lower()
+			local hit = nil
+			for _, w in ipairs(words) do
+				if lower:find(w, 1, true) then hit = w break end
+			end
+			if hit then
+				local okC, cls = pcall(function() return inst.ClassName end)
+				if okC and (cls == "Part" or cls == "MeshPart" or cls == "Folder" or cls == "Model" or cls == "SpawnLocation") then
+					count = count + 1
+					if count <= 10 then
+						lines[#lines + 1] = ("[%s] %s (%s)"):format(cls, fullPath(inst), hit)
+					end
+				end
+			end
+		end
+		if i % 4000 == 0 then task.wait() end
+	end
+	pushDetector(scan, "safezone", "SAFE ZONES", how, count > 0 and "on" or "info",
+		count > 0 and ("%d safe / spawn looking objects"):format(count) or "no safe or spawn names found", lines)
+	if log then log(("safe zones · %d matching objects"):format(count), count > 0 and "amber" or "muted") end
+end
+
+local function runKeyStringScan(scan, log)
+	local how = "Searches StringValue objects named key, code, password, secret, token or promo for the text they hold — sometimes the key or code the game expects."
+	local words = { "key", "code", "password", "secret", "token", "promo", "pass" }
+	local lines, count = {}, 0
+	for _, inst in ipairs(scan.valueList or {}) do
+		local okC, cls = pcall(function() return inst.ClassName end)
+		if okC and cls == "StringValue" then
+			local okN, name = pcall(function() return tostring(inst.Name) end)
+			if okN then
+				local lower = name:lower()
+				local hit = nil
+				for _, w in ipairs(words) do
+					if lower:find(w, 1, true) then hit = w break end
+				end
+				if hit then
+					local okV, val = pcall(function() return tostring(inst.Value) end)
+					val = okV and val or ""
+					if #val <= 200 then
+						count = count + 1
+						if count <= 10 then
+							local shown = #val > 60 and (val:sub(1, 60) .. "…") or val
+							lines[#lines + 1] = ("%s = %s · %s"):format(name, string.format("%q", shown), fullPath(inst))
+						end
+					end
+				end
+			end
+		end
+	end
+	pushDetector(scan, "keys", "KEY / CODE STRINGS", how, count > 0 and "on" or "info",
+		count > 0 and ("%d key-looking strings"):format(count) or "no key-looking strings", lines)
+end
+
+local function runScoreScan(scan, log)
+	local how = "Gives every remote a score out of 15 from the clues found: hot name, outside the game tree, no client listener, unreliable, table args and the bypass tools you have. Higher score = better target."
+	local scored = {}
+	for _, r in ipairs(scan.remotes) do
+		if r.template == nil then r.template = templates[r.path] end
+		r.score = scoreRemote(scan, r)
+		scored[#scored + 1] = r
+	end
+	table.sort(scored, function(a, b)
+		if a.score ~= b.score then return a.score > b.score end
+		return tostring(a.path) < tostring(b.path)
+	end)
+	scan.scored = scored
+	local lines = {}
+	for i = 1, math.min(#scored, 15) do
+		local r = scored[i]
+		if (r.score or 0) > 0 then
+			lines[#lines + 1] = ("S%d  [%s] %s"):format(r.score, r.class, r.path)
+		end
+	end
+	local top = scored[1]
+	pushDetector(scan, "score", "BYPASS SCORE", how, (top and top.score or 0) >= 6 and "on" or "info",
+		top and top.score and ("top target S%d · %s"):format(top.score, tostring(top.path)) or "no remotes to score", lines)
+	if log and top then
+		log(("scores · top target S%d"):format(top.score or 0), "cyan")
+	end
+end
+
+local COLD_HOW = "Remotes that were never fired and have no client listener for 20 seconds while SPY or WATCH is on — old, dev or unused remotes are often the easiest targets."
+
+local function runAllDetectors(scan, log)
+	local order = {
+		runSourceScan, runTemplateScan, runFireOnlyScan, runStatsAudit, runAdminUiScan,
+		runAdminToolScan, runAttributeScan, runValueScan, runNilScan, runHookProbe,
+		runUnreliableScan, runSafeZoneScan, runKeyStringScan, runScoreScan,
+	}
+	if log then log("running bypass detectors …", "cyan") end
+	for _, fn in ipairs(order) do
+		local ok, err = pcall(fn, scan, log)
+		if not ok and log then
+			log("detector error · " .. tostring(err), "red")
+		end
+		task.wait()
+	end
+	pushDetector(scan, "cold", "COLD REMOTES", COLD_HOW, "info", "waiting — turn SPY or WATCH on for 20s", {})
+end
+
 -- Runs the whole scan; onPhase (optional) lets the UI refresh between phases.
 local function scanGame(scan, log, onPhase)
 	local phase = function()
@@ -672,6 +1299,7 @@ local function scanGame(scan, log, onPhase)
 	probeTargets(scan, log)
 	probeMetatable(scan, log)
 	probeFunctions(scan, log)
+	runAllDetectors(scan, log)
 	phase()
 end
 
@@ -945,7 +1573,7 @@ end
 -- ============================================================
 local ui = {
 	tab = "scanner",
-	sendPick = { summary = true, bypass = true, remotes = true, interactions = true, checks = true, diff = true },
+	sendPick = { summary = true, targets = true, bypassdet = true, bypass = true, remotes = true, interactions = true, checks = true, diff = true },
 }
 local connections = {}
 local scanning = false
@@ -963,6 +1591,7 @@ local toggleSpy
 local loadOffer
 local setTab
 local renderSend
+local renderBypass
 local refreshSendBar
 
 local function track(conn)
@@ -1059,16 +1688,18 @@ end
 
 local function updateChips()
 	if not ui.chips then return end
-	local counts = { remotes = 0, hot = 0, bypass = 0 }
+	local counts = { remotes = 0, hot = 0, fire = 0, bypass = 0 }
 	local scan = ui.scan
 	if scan then
 		counts.remotes = #scan.remotes
 		counts.bypass = #scan.bypass
-		local hotCount = 0
+		local hotCount, fireCount = 0, 0
 		for _, r in ipairs(scan.remotes) do
 			if isInteresting(r) then hotCount = hotCount + 1 end
+			if isFireOnly(r) or r.fireOnly then fireCount = fireCount + 1 end
 		end
 		counts.hot = hotCount
+		counts.fire = fireCount
 	end
 	for key, chip in pairs(ui.chips) do
 		local text = chip.label .. " " .. fmt(counts[key] or 0)
@@ -1077,13 +1708,34 @@ local function updateChips()
 	end
 end
 
+local function recordTemplate(path, text)
+	if type(path) ~= "string" or type(text) ~= "string" or text == "" then return end
+	if #text > 160 then text = text:sub(1, 160) end
+	templates[path] = text
+	local scan = ui.scan
+	if not scan then return end
+	for _, r in ipairs(scan.remotes) do
+		if r.path == path then
+			r.template = text
+			local label = r._path
+			if label and label.Parent ~= nil then
+				label.Text = tostring(r.path) .. "  →  " .. text
+			end
+			break
+		end
+	end
+end
+
 -- ---- badges + spy ---------------------------------------------------------
 local function badgeTextFor(r)
 	local badges = {}
+	if (r.score or 0) > 0 then badges[#badges + 1] = "S" .. tostring(r.score) end
 	if r.new then badges[#badges + 1] = "NEW" end
 	if r.saved then badges[#badges + 1] = "SAVED" end
 	if r.outside then badges[#badges + 1] = "OUT" end
+	if r.unreliable then badges[#badges + 1] = "UNREL" end
 	if r.hot then badges[#badges + 1] = "HOT" end
+	if isFireOnly(r) then badges[#badges + 1] = "FIRE" end
 	if r.listeners then badges[#badges + 1] = "×" .. tostring(r.listeners) end
 	if (r.calls or 0) > 0 then badges[#badges + 1] = "call" .. tostring(r.calls) end
 	return #badges > 0 and table.concat(badges, " ") or ""
@@ -1092,7 +1744,7 @@ end
 local function badgeColorFor(r)
 	if r.outside then return COLOR.cyan end
 	if r.new then return COLOR.green end
-	if r.hot or (r.listeners or 0) > 0 or (r.calls or 0) > 0 then return COLOR.amber end
+	if r.hot or r.unreliable or isFireOnly(r) or (r.listeners or 0) > 0 or (r.calls or 0) > 0 or (r.score or 0) >= 6 then return COLOR.amber end
 	return COLOR.muted
 end
 
@@ -1145,6 +1797,8 @@ local function spyRecord(inst, method, pack)
 	if record then
 		name = record.name
 		record.calls = (record.calls or 0) + 1
+		local tpl = templateFromPack(pack)
+		if tpl ~= "" then recordTemplate(record.path, tpl) end
 		updateCardBadge(record)
 	else
 		local okN, n = pcall(function() return tostring(inst.Name) end)
@@ -1416,10 +2070,12 @@ local function addRemoteRow(r, order)
 		Size = UDim2.fromOffset(CARD_W - 16, 13),
 		BackgroundTransparency = 1,
 		Font = Enum.Font.Code, TextSize = 10,
-		Text = tostring(r.path), TextXAlignment = Enum.TextXAlignment.Left,
+		Text = r.template and (tostring(r.path) .. "  →  " .. tostring(r.template)) or tostring(r.path),
+		TextXAlignment = Enum.TextXAlignment.Left,
 		TextTruncate = Enum.TextTruncate.AtEnd,
 		TextColor3 = COLOR.muted,
 	})
+	r._path = pathLabel
 
 	local pressStart = nil
 	card.InputBegan:Connect(function(input)
@@ -1596,10 +2252,21 @@ local function rebuildList()
 				end
 				table.sort(list, function(a, b)
 					if a.outside ~= b.outside then return a.outside == true end
+					local sa, sb = a.score or 0, b.score or 0
+					if sa ~= sb then return sa > sb end
 					local la, lb = a.listeners or -1, b.listeners or -1
 					if la ~= lb then return la > lb end
-					if a.hot ~= b.hot then return a.hot == true end
 					return tostring(a.name) < tostring(b.name)
+				end)
+			elseif ui.filter == "fire" then
+				list = {}
+				for _, r in ipairs(scan.remotes) do
+					if isFireOnly(r) or r.fireOnly then list[#list + 1] = r end
+				end
+				table.sort(list, function(a, b)
+					local sa, sb = a.score or 0, b.score or 0
+					if sa ~= sb then return sa > sb end
+					return tostring(a.path) < tostring(b.path)
 				end)
 			end
 			for _, r in ipairs(list) do
@@ -1610,7 +2277,7 @@ local function rebuildList()
 		end
 	end
 
-	ui.emptyLabel.Visible = count == 0 and ui.tab ~= "send"
+	ui.emptyLabel.Visible = count == 0 and ui.tab == "scanner"
 	if count == 0 then
 		if scanning then
 			ui.emptyLabel.Text = "Scanning…"
@@ -1618,6 +2285,8 @@ local function rebuildList()
 			ui.emptyLabel.Text = "No bypass findings yet — press RESCAN."
 		elseif scan and ui.filter == "hot" then
 			ui.emptyLabel.Text = "No hot remotes. Try REMOTES for the full list."
+		elseif scan and ui.filter == "fire" then
+			ui.emptyLabel.Text = "No fire-only remotes — every remote has a client listener."
 		elseif scan then
 			ui.emptyLabel.Text = "No remotes found in this game."
 		else
@@ -1635,6 +2304,8 @@ local function refreshAll()
 	if ui.tab == "send" then
 		renderSend()
 		refreshSendBar()
+	elseif ui.tab == "bypass" then
+		renderBypass()
 	end
 end
 
@@ -1758,6 +2429,8 @@ local function doFire()
 		setSheetResult(false, tostring(args))
 		return
 	end
+	local tpl = templateFromArgs(args)
+	if tpl ~= "" then recordTemplate(r.path, tpl) end
 	local isFn = r.class == "RemoteFunction" or r.class == "BindableFunction"
 	if ui.resultLabel then
 		ui.resultLabel.Text = isFn and "invoking…" or "firing…"
@@ -1794,7 +2467,7 @@ openSheet = function(r)
 	if ui.sheetTag then ui.sheetTag.Text = REMOTE_TAG[r.class] or "REMOTE" end
 	if ui.sheetName then ui.sheetName.Text = tostring(r.name) end
 	if ui.sheetPath then ui.sheetPath.Text = tostring(r.path) end
-	if ui.argsBox then ui.argsBox.Text = fireMemory[r.path] or "" end
+	if ui.argsBox then ui.argsBox.Text = fireMemory[r.path] or r.template or templates[r.path] or "" end
 	local isFn = r.class == "RemoteFunction" or r.class == "BindableFunction"
 	if ui.actionBtn then ui.actionBtn.Text = isFn and "INVOKE" or "FIRE" end
 	if ui.resultLabel then
@@ -1831,7 +2504,7 @@ loadOffer = function()
 end
 
 -- ---- send tab: what to send back -------------------------------------------
-local SEND_KEYS = { "summary", "bypass", "remotes", "interactions", "checks", "diff" }
+local SEND_KEYS = { "summary", "targets", "bypassdet", "bypass", "remotes", "checks", "interactions", "diff" }
 
 local function getSendSection(key)
 	local scan = ui.scan
@@ -1840,6 +2513,7 @@ local function getSendSection(key)
 	if key == "summary" then
 		return {
 			key = key,
+			tier = "1 FIRST",
 			title = "SUMMARY",
 			why = "Place, job, executor, identity and scan counts — the header for the whole pack.",
 			preview = ("place %s · %d remotes · %d bypass · %d prompts"):format(
@@ -1871,6 +2545,7 @@ local function getSendSection(key)
 		end
 		return {
 			key = key,
+			tier = "4 HIGH",
 			title = "BYPASS",
 			why = "Bypass methods found: executor API, game metatable, listeners, prompts, hot names.",
 			preview = #names > 0 and ("on: " .. table.concat(names, ", ")) or "nothing flagged as on",
@@ -1902,6 +2577,7 @@ local function getSendSection(key)
 		end
 		return {
 			key = key,
+			tier = "5 HIGH",
 			title = "REMOTES",
 			why = "Every RemoteEvent / RemoteFunction / Unreliable / Bindable with path, parent, listeners and flags.",
 			preview = ("%d hot · %d with listeners · %d outside the tree"):format(hotCount, listenerCount, outsideCount),
@@ -1930,6 +2606,7 @@ local function getSendSection(key)
 		end
 		return {
 			key = key,
+			tier = "7 OK",
 			title = "INTERACTIONS",
 			why = "Proximity prompts, click detectors and touch transmitters — the interaction bypass surface.",
 			preview = ("%d prompts · %d clickers · %s touches"):format(#scan.prompts, #scan.clickers, fmt(scan.touches or 0)),
@@ -1959,6 +2636,7 @@ local function getSendSection(key)
 		end
 		return {
 			key = key,
+			tier = "6 GOOD",
 			title = "CHECKS + HOT",
 			why = "Scripts named like anti-cheat checks, plus every remote named give / kick / admin / key …",
 			preview = ("%d check scripts · %d hot remotes"):format(#scan.checkScripts, scan.hotCount or 0),
@@ -1995,9 +2673,59 @@ local function getSendSection(key)
 		end
 		return {
 			key = key,
+			tier = "8 OK",
 			title = "DIFF",
 			why = "What changed since the saved scan: remotes that appeared, vanished or changed listener count.",
 			preview = ("+%d new · -%d gone · ~%d listener changes"):format(#diff.added, #diff.removed, #diff.changes),
+			lines = lines,
+		}
+	end
+
+	if key == "targets" then
+		local scored = scan.scored or {}
+		local lines = {}
+		local count = 0
+		for i = 1, math.min(#scored, 60) do
+			local r = scored[i]
+			if (r.score or 0) > 0 then
+				count = count + 1
+				lines[#lines + 1] = ("S%d  [%s] %s"):format(r.score, r.class, r.path)
+			end
+		end
+		if count == 0 then return nil end
+		local pack = { ("=== VPZ HUB SEND · TOP TARGETS (%d) ==="):format(count) }
+		for _, line in ipairs(lines) do pack[#pack + 1] = line end
+		return {
+			key = key,
+			tier = "2 OP",
+			title = "TOP TARGETS",
+			why = "Remotes scored by bypass odds — the best target first (hot name, outside, fire-only, unreliable, table args).",
+			preview = ("top: S%d %s"):format(scored[1].score or 0, tostring(scored[1].path)),
+			lines = pack,
+		}
+	end
+
+	if key == "bypassdet" then
+		local bp = scan.bp or {}
+		if #bp == 0 then return nil end
+		local lines = { "=== VPZ HUB SEND · BYPASS DETECTORS ===" }
+		local found = 0
+		for _, d in ipairs(bp) do
+			if d.state == "on" then found = found + 1 end
+			lines[#lines + 1] = ""
+			local mark = d.state == "on" and "+" or (d.state == "off" and "-" or "~")
+			lines[#lines + 1] = ("[%s] %s — %s"):format(mark, tostring(d.title), tostring(d.summary))
+			lines[#lines + 1] = "  " .. tostring(d.how or "")
+			for _, l in ipairs(d.lines or {}) do
+				lines[#lines + 1] = "  " .. tostring(l)
+			end
+		end
+		return {
+			key = key,
+			tier = "3 BEST",
+			title = "BYPASS DETECTORS",
+			why = "The 15 plain-language checks: source, templates, fire-only, stats, score, admin UIs, tools, attributes, values, nil, hooks, cold, unreliable, zones, keys.",
+			preview = ("%d of %d detectors found something"):format(found, #bp),
 			lines = lines,
 		}
 	end
@@ -2009,6 +2737,8 @@ local function sectionAvailable(key)
 	local scan = ui.scan
 	if not scan then return false end
 	if key == "diff" then return scan.diff ~= nil end
+	if key == "bypassdet" then return scan.bp ~= nil and #scan.bp > 0 end
+	if key == "targets" then return scan.scored ~= nil and #scan.scored > 0 end
 	return true
 end
 
@@ -2211,7 +2941,8 @@ local function addSendCard(section, order)
 		Position = UDim2.fromOffset(36, 6),
 		Size = UDim2.fromOffset(CARD_W - 36 - 84, 17),
 		Font = Enum.Font.GothamSemibold, TextSize = 13,
-		Text = section.title, TextXAlignment = Enum.TextXAlignment.Left,
+		Text = (section.tier and (tostring(section.tier) .. " · ") or "") .. tostring(section.title),
+		TextXAlignment = Enum.TextXAlignment.Left,
 		TextTruncate = Enum.TextTruncate.AtEnd,
 		TextColor3 = COLOR.text,
 	})
@@ -2301,8 +3032,8 @@ renderSend = function()
 			TextColor3 = color,
 		})
 	end
-	header("WHAT TO SEND", 15, 20, COLOR.text, false)
-	header("tap a section to tick it · COPY copies that section · COPY SELECTED sends the ticked ones", 10, 14, COLOR.muted, true)
+	header("WHAT TO SEND TO THE AI — BEST FIRST", 15, 20, COLOR.text, false)
+	header("1 FIRST → 2 OP → 3 BEST → 4-5 HIGH → 6 GOOD → 7-8 OK · tick a section · COPY copies it · COPY SELECTED packs the ticked ones", 10, 14, COLOR.muted, true)
 
 	local scan = ui.scan
 	if not scan then
@@ -2328,23 +3059,249 @@ renderSend = function()
 	refreshSendBar()
 end
 
+-- ---- bypass tab: the 15 checks in plain words ------------------------------
+local BYPASS_INTRO = "These 15 checks look at the game from your side and show where a bypass is likely. Green dot = something found, amber = a clue to look at, red = the check could not run. Every card says in plain words what it checks, and its COPY button copies the result for the AI."
+
+local function detectorTone(state)
+	if state == "on" then return COLOR.green end
+	if state == "off" then return COLOR.red end
+	return COLOR.amber
+end
+
+local function detectorLinesText(d)
+	local out = {}
+	out[#out + 1] = ("=== VPZ BYPASS · %s ==="):format(tostring(d.title))
+	out[#out + 1] = tostring(d.how or "")
+	out[#out + 1] = "result: " .. tostring(d.summary or "")
+	for _, line in ipairs(d.lines or {}) do
+		out[#out + 1] = "  " .. tostring(line)
+	end
+	return table.concat(out, "\n")
+end
+
+local function copyDetector(d)
+	local text = detectorLinesText(d)
+	if copyText(text) then
+		log(("copied · %s · %s chars"):format(tostring(d.title), fmt(#text)), "green")
+	else
+		log("clipboard failed", "red")
+		print(text)
+	end
+end
+
+local function copyBypassAll()
+	local scan = ui.scan
+	local out = {}
+	out[#out + 1] = "=== VPZ HUB BYPASS REPORT ==="
+	out[#out + 1] = BYPASS_INTRO
+	if scan and scan.bp and #scan.bp > 0 then
+		for _, d in ipairs(scan.bp) do
+			out[#out + 1] = ""
+			out[#out + 1] = detectorLinesText(d)
+		end
+	else
+		out[#out + 1] = "no scan yet — press RESCAN on the SCANNER tab"
+	end
+	out[#out + 1] = ""
+	out[#out + 1] = "=== END VPZ BYPASS REPORT ==="
+	local text = table.concat(out, "\n")
+	if copyText(text) then
+		log(("bypass report copied · %s chars"):format(fmt(#text)), "green")
+	else
+		log("clipboard failed", "red")
+		print(text)
+	end
+	if ui.bypassCopyAll then
+		ui.bypassCopyAll.Text = "COPIED"
+		task.delay(1.4, function()
+			if ui.bypassCopyAll then ui.bypassCopyAll.Text = "COPY ALL" end
+		end)
+	end
+end
+
+local function addDetectorCard(d, order)
+	local card = new("Frame", {
+		Parent = ui.bypassList, Name = "BypassCard", LayoutOrder = order,
+		Size = UDim2.fromOffset(CARD_W, 78),
+		BackgroundTransparency = 0, BorderSizePixel = 0,
+		BackgroundColor3 = COLOR.surface,
+	})
+	corner(card, 8)
+	local tone = detectorTone(d.state)
+	stroke(card, COLOR.line, 1)
+
+	local dot = new("Frame", {
+		Parent = card, BackgroundTransparency = 0, BorderSizePixel = 0,
+		Position = UDim2.fromOffset(10, 13),
+		Size = UDim2.fromOffset(6, 6),
+		BackgroundColor3 = tone,
+	})
+	corner(dot, 3)
+
+	local title = new("TextLabel", {
+		Parent = card, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(24, 6),
+		Size = UDim2.fromOffset(CARD_W - 24 - 80, 17),
+		Font = Enum.Font.GothamSemibold, TextSize = 12,
+		Text = tostring(d.title), TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = COLOR.text,
+	})
+
+	local copyBtn = new("TextButton", {
+		Parent = card,
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -8, 0, 6),
+		Size = UDim2.fromOffset(64, 24),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.raised,
+		Font = Enum.Font.GothamSemibold, TextSize = 9, Text = "COPY",
+		TextColor3 = COLOR.cyan,
+	})
+	corner(copyBtn, 6)
+	stroke(copyBtn, COLOR.line, 1)
+	copyBtn.Activated:Connect(function()
+		copyDetector(d)
+		copyBtn.Text = "COPIED"
+		task.delay(1.2, function()
+			if copyBtn.Parent ~= nil then copyBtn.Text = "COPY" end
+		end)
+	end)
+
+	local howLabel = new("TextLabel", {
+		Parent = card, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(24, 26),
+		Size = UDim2.fromOffset(CARD_W - 24 - 12, 28),
+		Font = Enum.Font.Gotham, TextSize = 10,
+		Text = tostring(d.how or ""), TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top,
+		TextColor3 = COLOR.muted,
+		ClipsDescendants = true,
+	})
+
+	local summary = new("TextLabel", {
+		Parent = card, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(24, 58),
+		Size = UDim2.fromOffset(CARD_W - 24 - 12, 14),
+		Font = Enum.Font.Code, TextSize = 10,
+		Text = tostring(d.summary or ""), TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = tone,
+	})
+
+	return card
+end
+
+renderBypass = function()
+	if not ui.bypassList then return end
+	for _, child in ipairs(ui.bypassList:GetChildren()) do
+		if child.Name == "BypassCard" then child:Destroy() end
+	end
+	local order = 0
+	local function header(text, size, height, color, mono, wrapped)
+		order = order + 1
+		return new("TextLabel", {
+			Parent = ui.bypassList, Name = "BypassCard", LayoutOrder = order,
+			Size = UDim2.fromOffset(CARD_W, height),
+			BackgroundTransparency = 1,
+			Font = mono and Enum.Font.Code or Enum.Font.GothamSemibold,
+			TextSize = size, Text = text,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Top,
+			TextWrapped = wrapped == true,
+			TextTruncate = wrapped and Enum.TextTruncate.None or Enum.TextTruncate.AtEnd,
+			TextColor3 = color,
+			ClipsDescendants = wrapped == true,
+		})
+	end
+	header("BYPASS DETECTION", 15, 20, COLOR.text, false, false)
+	header(BYPASS_INTRO, 10, 62, COLOR.muted, false, true)
+
+	local scan = ui.scan
+	local bp = scan and scan.bp or {}
+	if #bp == 0 then
+		header(scan and "No bypass checks yet — press RESCAN on SCANNER." or "No scan yet — open SCANNER and press RESCAN.", 12, 18, COLOR.amber, false, false)
+	else
+		for _, d in ipairs(bp) do
+			order = order + 1
+			addDetectorCard(d, order)
+		end
+		header("COLD REMOTES fills in after 20s with SPY or WATCH on.", 9, 14, COLOR.dim, true, false)
+	end
+
+	ui.bypassList.CanvasPosition = Vector2.new(0, 0)
+	if ui.updateBypassCanvas then task.defer(ui.updateBypassCanvas) end
+	if ui.bypassLabel then
+		local found = 0
+		for _, d in ipairs(bp) do
+			if d.state == "on" then found = found + 1 end
+		end
+		ui.bypassLabel.Text = ("%d checks · %d found"):format(#bp, found)
+	end
+end
+
+local function runColdScan(scan, log)
+	if not scan or scan.coldDone then return end
+	scan.coldDone = true
+	local list = {}
+	for _, r in ipairs(scan.remotes) do
+		if (r.calls or 0) == 0 and (r.listeners or 0) == 0 and (r.class == "RemoteEvent" or r.class == "RemoteFunction" or r.class == "UnreliableRemoteEvent") then
+			list[#list + 1] = r
+		end
+	end
+	table.sort(list, function(a, b)
+		if a.hot ~= b.hot then return a.hot == true end
+		return tostring(a.path) < tostring(b.path)
+	end)
+	local lines = {}
+	for i = 1, math.min(#list, 20) do
+		lines[#lines + 1] = ("[%s] %s"):format(list[i].class, list[i].path)
+	end
+	local entry = nil
+	for _, d in ipairs(scan.bp) do
+		if d.key == "cold" then
+			entry = d
+			break
+		end
+	end
+	if entry then
+		entry.state = #list > 0 and "on" or "info"
+		entry.summary = ("%d remotes unused this session"):format(#list)
+		entry.lines = lines
+	else
+		pushDetector(scan, "cold", "COLD REMOTES", COLD_HOW, #list > 0 and "on" or "info",
+			("%d remotes unused this session"):format(#list), lines)
+	end
+	scan.coldCount = #list
+	if log then
+		log(("cold remotes · %d never used this session"):format(#list), #list > 0 and "amber" or "muted")
+	end
+	if ui.tab == "bypass" then renderBypass() end
+	if ui.tab == "send" then renderSend() end
+end
+
 setTab = function(tab)
 	ui.tab = tab
 	local isSend = tab == "send"
+	local isBypass = tab == "bypass"
 	for key, wrap in pairs(ui.tabs or {}) do
 		local on = key == tab
 		wrap.btn.BackgroundTransparency = on and 0 or 1
 		wrap.btn.TextColor3 = on and COLOR.cyan or COLOR.muted
 	end
 	if ui.sheet and ui.sheet.Visible then closeSheet() end
-	if ui.chipRow then ui.chipRow.Visible = not isSend end
-	if ui.rescanBtn then ui.rescanBtn.Visible = not isSend end
-	if ui.stats then ui.stats.Visible = not isSend end
-	if ui.listView then ui.listView.Visible = not isSend end
-	if ui.emptyLabel and isSend then ui.emptyLabel.Visible = false end
+	if ui.chipRow then ui.chipRow.Visible = (not isSend) and (not isBypass) end
+	if ui.rescanBtn then ui.rescanBtn.Visible = (not isSend) and (not isBypass) end
+	if ui.stats then ui.stats.Visible = (not isSend) and (not isBypass) end
+	if ui.listView then ui.listView.Visible = (not isSend) and (not isBypass) end
+	if ui.emptyLabel and (isSend or isBypass) then ui.emptyLabel.Visible = false end
 	if ui.sendView then ui.sendView.Visible = isSend end
+	if ui.bypassView then ui.bypassView.Visible = isBypass end
 	if isSend then
 		renderSend()
+	elseif isBypass then
+		renderBypass()
 	else
 		rebuildList()
 	end
@@ -2388,6 +3345,24 @@ local function startScan()
 		end
 		setLive(false)
 		refreshAll()
+		if ok then
+			task.spawn(function()
+				local activeTime = 0
+				local started = os.clock()
+				while ui.scan == scan and not scan.coldDone and os.clock() - started < 300 do
+					task.wait(2)
+					if ui.scan ~= scan then return end
+					if spy.active or watch.active then
+						activeTime = activeTime + 2
+						if activeTime >= 20 then
+							local okCold, errCold = pcall(runColdScan, scan, log)
+							if not okCold then log("cold scan error · " .. tostring(errCold), "red") end
+							return
+						end
+					end
+				end
+			end)
+		end
 	end)
 end
 
@@ -2492,25 +3467,26 @@ local function buildUI()
 
 	local brand = new("TextLabel", {
 		Parent = topbar, BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(12, 7),
-		Size = UDim2.fromOffset(52, 24),
-		Font = Enum.Font.Code, TextSize = 17, Text = "VPZ",
+		Position = UDim2.fromOffset(10, 7),
+		Size = UDim2.fromOffset(42, 24),
+		Font = Enum.Font.Code, TextSize = 16, Text = "VPZ",
 		TextXAlignment = Enum.TextXAlignment.Left,
 		TextColor3 = COLOR.accent,
 	})
 	local brandTag = new("TextLabel", {
 		Parent = topbar, BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(56, 13),
-		Size = UDim2.fromOffset(44, 16),
-		Font = Enum.Font.Code, TextSize = 10, Text = "HUB",
+		Position = UDim2.fromOffset(48, 13),
+		Size = UDim2.fromOffset(22, 16),
+		Font = Enum.Font.Code, TextSize = 9, Text = "HUB",
 		TextXAlignment = Enum.TextXAlignment.Left,
 		TextColor3 = COLOR.dim,
 	})
 
 	ui.tabs = {}
 	local tabDefs = {
-		{ key = "scanner", label = "SCANNER", x = 104, w = 76 },
-		{ key = "send", label = "SEND", x = 186, w = 58 },
+		{ key = "scanner", label = "SCANNER", x = 74, w = 70 },
+		{ key = "bypass", label = "BYPASS", x = 148, w = 64 },
+		{ key = "send", label = "SEND", x = 216, w = 48 },
 	}
 	for _, def in ipairs(tabDefs) do
 		local btn = new("TextButton", {
@@ -2530,8 +3506,8 @@ local function buildUI()
 	local statusPill = new("TextLabel", {
 		Parent = topbar,
 		AnchorPoint = Vector2.new(1, 0.5),
-		Position = UDim2.new(1, -88, 0.5, 0),
-		Size = UDim2.fromOffset(66, 20),
+		Position = UDim2.new(1, -84, 0.5, 0),
+		Size = UDim2.fromOffset(56, 20),
 		BackgroundTransparency = 0, BorderSizePixel = 0,
 		BackgroundColor3 = COLOR.surface,
 		Font = Enum.Font.Code, TextSize = 9, Text = "IDLE",
@@ -2607,6 +3583,7 @@ local function buildUI()
 	local chipDefs = {
 		{ key = "remotes", label = "REMOTES" },
 		{ key = "hot", label = "HOT" },
+		{ key = "fire", label = "FIRE" },
 		{ key = "bypass", label = "BYPASS" },
 	}
 	for index, def in ipairs(chipDefs) do
@@ -2800,6 +3777,63 @@ local function buildUI()
 		TextColor3 = COLOR.muted,
 	})
 	ui.sendLabel = sendLabel
+
+	-- bypass tab (the 15 checks) -------------------------------------------------
+	local bypassView = new("Frame", {
+		Parent = root, Visible = false, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(0, SEND_Y),
+		Size = UDim2.fromOffset(BASE_W, SEND_H),
+	})
+	ui.bypassView = bypassView
+
+	local bypassList = new("ScrollingFrame", {
+		Parent = bypassView, Name = "BypassList",
+		BackgroundTransparency = 1, BorderSizePixel = 0,
+		Position = UDim2.fromOffset(0, 0),
+		Size = UDim2.fromOffset(BASE_W, BYP_LIST_H),
+		CanvasSize = UDim2.new(0, 0, 0, 0),
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		ScrollBarThickness = 4, ScrollBarImageTransparency = 0.4,
+		ScrollBarImageColor3 = COLOR.muted,
+		ClipsDescendants = true,
+	})
+	local bypassLayout = new("UIListLayout", { Parent = bypassList })
+	bypassLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	bypassLayout.FillDirection = Enum.FillDirection.Vertical
+	bypassLayout.Padding = UDim.new(0, 6)
+	bypassLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	ui.bypassList = bypassList
+	ui.updateBypassCanvas = autoCanvas(bypassList, bypassLayout)
+
+	local bypassBar = new("Frame", {
+		Parent = bypassView, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(0, BYP_LIST_H + 4),
+		Size = UDim2.fromOffset(BASE_W, BYP_BAR_H),
+	})
+
+	local bypassCopyAll = new("TextButton", {
+		Parent = bypassBar,
+		Position = UDim2.fromOffset(10, 5),
+		Size = UDim2.fromOffset(160, 34),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.cyan,
+		Font = Enum.Font.GothamBold, TextSize = 12, Text = "COPY ALL",
+		TextColor3 = COLOR.bg,
+	})
+	corner(bypassCopyAll, 8)
+	bypassCopyAll.Activated:Connect(function() copyBypassAll() end)
+	ui.bypassCopyAll = bypassCopyAll
+
+	local bypassLabel = new("TextLabel", {
+		Parent = bypassBar, BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -12, 0.5, 0),
+		Size = UDim2.fromOffset(220, 16),
+		Font = Enum.Font.Code, TextSize = 10, Text = "",
+		TextXAlignment = Enum.TextXAlignment.Right,
+		TextColor3 = COLOR.muted,
+	})
+	ui.bypassLabel = bypassLabel
 
 	-- live console --------------------------------------------------------------
 	local console = new("Frame", {
