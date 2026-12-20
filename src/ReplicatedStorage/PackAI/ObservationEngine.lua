@@ -11,6 +11,7 @@ local RunService = game:GetService("RunService")
 local Config = require(script.Parent:WaitForChild("Config"))
 local PackDetector = require(script.Parent:WaitForChild("PackDetector"))
 local PursuitMonitor = require(script.Parent:WaitForChild("PursuitMonitor"))
+local BaseFinder = require(script.Parent:WaitForChild("BaseFinder"))
 
 local LP = Players.LocalPlayer
 
@@ -40,11 +41,11 @@ local function characterSnapshot()
 	}
 end
 
--- Safe zone: detect via proximity-region conventions but validate. Candidate
--- names are probed; if none exist, isInsideSafeZone falls back to "distance
--- to known base position" only when the base sensor is confident.
-local function safeZoneSnapshot(charPos: Vector3?)
-	local zone: any = { position = nil, part = nil, inside = false }
+-- Safe zone: prefer a real zone part; otherwise the game's protection is the
+-- area around your OWN plot, so report the base with a radius instead of
+-- pretending no safe zone exists.
+local function safeZoneSnapshot(charPos: Vector3?, basePos: Vector3?)
+	local zone: any = { position = nil, part = nil, inside = false, radius = 0 }
 	if not charPos then return zone end
 	local candidates = {
 		Workspace:FindFirstChild("SafeZone"), Workspace:FindFirstChild("Safe Zone"),
@@ -55,44 +56,43 @@ local function safeZoneSnapshot(charPos: Vector3?)
 			if c:IsA("BasePart") then
 				zone.part = c
 				zone.position = c.Position
+				zone.radius = math.max(c.Size.X, c.Size.Z) / 2
 				local rel = c.CFrame:PointToObjectSpace(charPos)
 				zone.inside = math.abs(rel.X) <= c.Size.X / 2
 					and math.abs(rel.Y) <= c.Size.Y / 2
 					and math.abs(rel.Z) <= c.Size.Z / 2
 			elseif c:IsA("Model") then
 				zone.position = c:GetPivot().Position
-				-- inside-test deferred to real gameplay confirmation elsewhere
+				zone.radius = 120
 			end
-			if zone.part then break end
+			if zone.position then break end
 		end
+	end
+	if not zone.position and basePos then
+		zone.position = basePos
+		zone.radius = 160
+		zone.source = "base_area"
+		zone.inside = (charPos - basePos).Magnitude <= zone.radius
+	elseif zone.position then
+		zone.source = zone.part and "zone_part" or "zone_model"
 	end
 	return zone
 end
 
--- Base/home: own plot detection via ownership attributes (validated, not name-guessed)
+-- Base/home: the plot that actually belongs to the local player.
 local function baseSnapshot(charPos: Vector3?)
-	local base: any = { plot = nil, position = nil, slots = {} }
-	local Plots = Workspace:FindFirstChild("Plots")
-	local myId = LP and tostring(LP.UserId)
-	if not Plots or not myId then return base end
-	pcall(function()
-		for _, plot in ipairs(Plots:GetChildren()) do
-			if plot.Parent then
-				for _, d in ipairs(plot:GetDescendants()) do
-					local owner = d:GetAttribute("HatcheryOwner")
-						or d:GetAttribute("PlacementIntroOwnerUserId")
-						or d:GetAttribute("OwnerId")
-					if owner ~= nil and tostring(owner) == myId then
-						base.plot = plot
-						local part = plot:FindFirstChildWhichIsA("BasePart", true)
-						base.position = part and part.Position or nil
-						break
-					end
-				end
-			end
-			if base.plot then break end
-		end
-	end)
+	local found = BaseFinder.find()
+	local base = {
+		plot = found.plot,
+		position = found.position,
+		confidence = found.confidence,
+		strategy = found.strategy,
+		slots = found.slots or {},
+	}
+	if not base.position then
+		base.position = charPos
+		base.strategy = "character_position"
+	end
 	return base
 end
 
@@ -103,8 +103,8 @@ function Observation.build(): any
 		local char = characterSnapshot()
 		local charPos = char.position
 		local packs = PackDetector.scan()
-		local zone = safeZoneSnapshot(charPos)
 		local base = baseSnapshot(charPos)
+		local zone = safeZoneSnapshot(charPos, base.position)
 		local pursuit = PursuitMonitor.snapshot(charPos, char.rootPart)
 		local carrying = CarryingCheck(char)
 		return {

@@ -99,6 +99,7 @@ local modules = {
 	"RoutePlanner", "NavigationController", "CarryingController",
 	"AcquisitionController", "DeliveryController", "RecoveryManager",
 	"DecisionEngine", "AIController", "HubUI",
+	"BaseFinder", "Mover", "DeepScan",
 }
 
 local function linesOf(s)

@@ -85,15 +85,18 @@ local LOAD_ORDER = {
 	"Config",                -- feature detection / tunables (no deps)
 	"LearningMemory",        -- Config
 	"PursuitMonitor",        -- Config
-	"PackDetector",          -- Config, LearningMemory
 	"TraversalAnalyzer",     -- Config, LearningMemory
+	"BaseFinder",            -- Config (lazy: Mover)
+	"Mover",                 -- Config, TraversalAnalyzer, LearningMemory
+	"PackDetector",          -- Config, LearningMemory, BaseFinder
+	"DeepScan",              -- Config, PackDetector
 	"PerformanceEvaluator",  -- LearningMemory
-	"ObservationEngine",     -- Config, PackDetector, PursuitMonitor
+	"ObservationEngine",     -- Config, PackDetector, PursuitMonitor, BaseFinder
 	"RoutePlanner",          -- Config, TraversalAnalyzer, PursuitMonitor, LearningMemory
-	"NavigationController",  -- Config, TraversalAnalyzer, RoutePlanner, LearningMemory
+	"NavigationController",  -- Config, TraversalAnalyzer, RoutePlanner, LearningMemory, Mover
 	"CarryingController",    -- Config, ObservationEngine, LearningMemory
-	"AcquisitionController", -- Config, PackDetector, CarryingController, LearningMemory
-	"DeliveryController",    -- Config, CarryingController, LearningMemory
+	"AcquisitionController", -- Config, PackDetector, CarryingController, LearningMemory, Mover
+	"DeliveryController",    -- Config, CarryingController, LearningMemory, Mover, BaseFinder
 	"RecoveryManager",       -- Config, ObservationEngine, CarryingController, NavigationController, LearningMemory
 	"DecisionEngine",        -- Config, PackDetector, LearningMemory, PursuitMonitor
 	"AIController",          -- everything above
@@ -152,6 +155,9 @@ local PackAI = {
 	Recovery = Loaded.RecoveryManager,
 	LearningMemory = Loaded.LearningMemory,
 	Performance = Loaded.PerformanceEvaluator,
+	BaseFinder = Loaded.BaseFinder,
+	Mover = Loaded.Mover,
+	DeepScan = Loaded.DeepScan,
 }
 _G.PackAI = PackAI
 

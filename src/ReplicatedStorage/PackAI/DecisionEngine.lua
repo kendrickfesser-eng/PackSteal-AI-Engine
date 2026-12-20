@@ -56,16 +56,18 @@ function Decision.decide(obs: any, state: {wasCarrying: boolean, needNav: boolea
 	for _, entry in ipairs(obs.packs) do
 		if PackDetector.isAvailable(entry) and not PackDetector.isBlacklisted(entry.id) then
 			local dist = (entry.position - charPos).Magnitude
-			if dist < 4000 then
+			if dist < 6000 then
 				local successProb = packSuccessProbability(tostring(entry.packType))
-				local speed = obs.character and obs.character.speed or 24
-				local travelTime = dist / math.max(8, speed)
+				local speed = Config.TUNABLES.HopStudsPerSecond
+				local travelTime = dist / math.max(120, speed)
 				local danger = Pursuit.active and Pursuit.threat or 0
 				local blockedPenalty = obs.obstructionAhead and 0.2 or 0
-				-- utility = value * successProb / cost, threatened targets demoted
-				local value = 100 + entry.rarityRank * 250 + entry.weight * 0.3
+				-- value is dominated by the pack's luck multiplier, so the AI
+				-- always prefers the biggest luck it can realistically reach
+				local luck = entry.luck or 0
+				local value = 100 + luck * 10000 + entry.rarityRank * 250 + entry.weight * 0.3
 				local utility = value * successProb
-					/ (travelTime + 2.5)
+					/ (travelTime + 2.0)
 					* (1 - danger * 0.6)
 					* (1 - blockedPenalty * 0.4)
 				if utility > bestUtility then
@@ -79,8 +81,9 @@ function Decision.decide(obs: any, state: {wasCarrying: boolean, needNav: boolea
 		return {
 			action = "acquire",
 			pack = bestPack,
-			reason = ("pack %s rarity=%s dist=%dm utility=%.1f"):format(
-				tostring(bestPack.name), tostring(bestPack.rarity), math.floor((bestPack.position - charPos).Magnitude), bestUtility),
+			reason = ("pack %s luck=%s rarity=%s dist=%dm utility=%.0f"):format(
+				tostring(bestPack.name), tostring(bestPack.luck or 0), tostring(bestPack.rarity),
+				math.floor((bestPack.position - charPos).Magnitude), bestUtility),
 			score = bestUtility,
 		}
 	end

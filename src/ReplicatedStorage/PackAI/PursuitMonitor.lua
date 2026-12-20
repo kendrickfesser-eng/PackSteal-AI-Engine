@@ -113,20 +113,22 @@ function Pursuit.snapshot(charPos: Vector3?, rootPart: BasePart?)
 	return cache
 end
 
--- RoutePlanner asks: is segment [from->to] likely to pass near a threat?
-function Pursuit.segmentDanger(from: Vector3, to: Vector3): number
-	if not Pursuit.closest or not Pursuit.active then return 0 end
-	local pos = Pursuit.closest.position
-	local d = distanceToSegment(pos, from, to)
-	return math.clamp(1 - d / 80, 0, 1)
-end
-
+-- Distance from a point to a segment (used by segmentDanger).
 local function distanceToSegment(p: Vector3, a: Vector3, b: Vector3): number
 	local ab = b - a
 	local len = ab.Magnitude
 	if len < 0.01 then return (p - a).Magnitude end
 	local t = math.clamp((p - a):Dot(ab) / (len * len), 0, 1)
 	return (p - (a + ab * t)).Magnitude
+end
+
+-- RoutePlanner asks: is segment [from->to] likely to pass near a threat?
+function Pursuit.segmentDanger(from: Vector3, to: Vector3): number
+	if not Pursuit.closest or not Pursuit.active then return 0 end
+	local pos = Pursuit.closest.position
+	if not pos then return 0 end
+	local d = distanceToSegment(pos, from, to)
+	return math.clamp(1 - d / 80, 0, 1)
 end
 
 return Pursuit

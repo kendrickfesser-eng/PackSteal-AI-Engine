@@ -78,16 +78,16 @@ end
 -- ============================================================
 local function describePack(e)
 	if type(e) ~= "table" then return "?" end
-	return ("%s | id=%s | rarity=%s | weight=%s | type=%s"):format(
-		tostring(e.name), tostring(e.id), tostring(e.rarity or e.rarityRank or "?"),
-		tostring(e.weight or 0), tostring(e.packType or "?"))
+	return ("%s | luck=%s (%s) | rarity=%s | stage=%s | %dm"):format(
+		tostring(e.name), tostring(e.luck or 0), tostring(e.luckSource or "?"),
+		tostring(e.rarity or "?"), tostring(e.stage or "map"), math.floor(e.distance or 0))
 end
 
-local function scanAndReport()
+local function scanAndReport(deep)
 	local P = engine()
 	if not P then out("engine not ready") return {} end
-	local packs = P.PackDetector.scan(true)
-	out(("scan: %d pack(s) found"):format(#packs))
+	local packs = P.PackDetector.scan(true, deep)
+	out(("scan: %d pack(s), best first"):format(#packs))
 	for i = 1, math.min(#packs, 12) do
 		out(("  [%d] %s"):format(i, describePack(packs[i])))
 	end
@@ -96,11 +96,11 @@ end
 
 local function refreshDropdown(packs)
 	if not targetDropdown then return end
-	local options = { "Best (auto)" }
-	targetOptionToId = { ["Best (auto)"] = nil }
+	local options = { "Best luck (auto)" }
+	targetOptionToId = { ["Best luck (auto)"] = nil }
 	for i = 1, math.min(#packs, 25) do
 		local e = packs[i]
-		local label = ("%d. %s (%s)"):format(i, tostring(e.name), tostring(e.rarity or e.packType or "?"))
+		local label = ("%d. %s (luck %s)"):format(i, tostring(e.name), tostring(e.luck or 0))
 		options[#options + 1] = label
 		targetOptionToId[label] = e.id
 	end
@@ -116,8 +116,11 @@ local function pickTarget(packs)
 			if tostring(e.id) == tostring(id) then return e end
 		end
 	end
-	for _, e in ipairs(packs) do
-		if P and P.PackDetector.isAvailable(e) then return e end
+	-- default: the biggest luck multiplier that is actually available
+	if P then
+		for _, e in ipairs(packs) do
+			if P.PackDetector.isAvailable(e) and not P.PackDetector.isBlacklisted(e.id) then return e end
+		end
 	end
 	return nil
 end
@@ -131,15 +134,16 @@ local function runJourney(pack)
 	if busy then out("a journey is already running — wait or press Stop") return end
 	if not pack then out("no pack to steal — press Scan Packs first") return end
 	busy = true
-	out(("stealing %s (%s) ..."):format(tostring(pack.name), tostring(pack.id)))
+	out(("stealing %s (luck %s) ..."):format(tostring(pack.name), tostring(pack.luck or 0)))
 	task.spawn(function()
-		local ok, err = pcall(function() P.AI.runJourney(pack) end)
+		local ok, result = pcall(P.AI.stealPack, pack)
 		busy = false
 		if ok then
-			out(("journey finished: state=%s cycles=%s"):format(
-				tostring(P.AI.state), tostring(P.AI.cycleCount)))
+			out(("journey %s: state=%s cycles=%s"):format(
+				tostring(result), tostring(P.AI.state), tostring(P.AI.cycleCount)))
+			out(P.AI.status())
 		else
-			out("journey error: " .. tostring(err))
+			out("journey error: " .. tostring(result))
 		end
 	end)
 end
@@ -155,16 +159,48 @@ end
 local function returnHome()
 	local P = engine()
 	if not P then return end
-	local obs = P.Observation.latest(1)
-	local base = obs and obs.base
-	local basePos = base and base.position
-	if not basePos then out("return: base not found in observation") return end
-	out("returning home ...")
-	local arrived = P.Navigation.navigate(basePos, obs, function()
-		return not P.Carrying.confirm() -- stop if the carry ends unexpectedly
+	if busy then out("busy — wait or press Stop") return end
+	busy = true
+	task.spawn(function()
+		local ok, res = pcall(P.AI.goHome)
+		busy = false
+		out(("return home: ok=%s state=%s base=%s"):format(
+			tostring(ok and res), tostring(P.AI.state),
+			P.AI.lastBase and (P.AI.lastBase.plot and P.AI.lastBase.plot.Name or tostring(P.AI.lastBase.position)) or "?"))
 	end)
-	out(("return: arrived=%s abort=%s recalcs=%s"):format(
-		tostring(arrived), tostring(P.Navigation.abortReason), tostring(P.Navigation.recalcsUsed)))
+end
+
+local function findMyBase()
+	local P = engine()
+	if not P then return end
+	local b = P.BaseFinder.find(true)
+	out(("my base: plot=%s strategy=%s confidence=%.2f pos=%s slots=%d"):format(
+		b.plot and b.plot.Name or "none", tostring(b.strategy), b.confidence or 0,
+		tostring(b.position), #(b.slots or {})))
+	for i = 1, math.min(#(b.slots or {}), 8) do
+		local s = b.slots[i]
+		out(("  slot %s occupied=%s pos=%s"):format(
+			tostring(s.index or i), tostring(s.occupied), tostring(s.position)))
+	end
+	if b.plot == nil then
+		out("no ownership evidence found — using spawn point (will NOT walk into another plot)")
+	end
+	return b
+end
+
+local function deepScan()
+	local P = engine()
+	if not P then return end
+	if busy then out("busy — wait or press Stop") return end
+	busy = true
+	out("deep scan: streaming zones and walking the map ...")
+	task.spawn(function()
+		local ok, report = pcall(P.DeepScan.run, {})
+		busy = false
+		if not ok then out("deep scan failed: " .. tostring(report)) return end
+		out(P.DeepScan.summarize(report))
+		out(("known signatures now marked after commit: %d"):format(P.DeepScan.commit(report)))
+	end)
 end
 
 local function deliverAtBase()
@@ -208,10 +244,13 @@ local function printObservation()
 	local zone = obs.safeZone or {}
 	local pursuit = obs.pursuit or {}
 	local closest = pursuit.closest
-	out(("obs: char=%s | packs=%d | carrying=%s | base=%s | safeZone=%s inside=%s | threat=%s closest=%s"):format(
+	out(("obs: char=%s | packs=%d | carrying=%s | base=%s (%s conf %.2f) | safeZone=%s inside=%s | threat=%s closest=%s"):format(
 		tostring(char.position), #(obs.packs or {}), tostring(obs.carrying),
-		tostring(base.position), tostring(zone.position), tostring(zone.inside),
+		tostring(base.position), tostring(base.strategy), base.confidence or 0,
+		tostring(zone.position), tostring(zone.inside),
 		tostring(pursuit.threat), closest and tostring(closest.distance) or "none"))
+	out(("mover: hops=%s blocked=%s status=%s"):format(
+		tostring(P.Mover.hopsDone), tostring(P.Mover.blockedHops), tostring(P.Mover.lastStatus)))
 end
 
 local function printCapabilities()
@@ -274,40 +313,50 @@ function HubUI.show()
 		Content = "The AI does nothing on its own. Scan lists packs; Steal runs the full cycle: travel → grab → carry → return → safe zone → deliver.",
 	})
 	stealTab:CreateButton({
-		Name = "🔍 Scan Packs (print list)",
+		Name = "🔍 Scan Packs — luck ranking",
 		Callback = function()
-			local packs = scanAndReport()
+			local packs = scanAndReport(false)
 			refreshDropdown(packs)
 		end,
 	})
+	stealTab:CreateButton({
+		Name = "🛰 Deep Scan — find everything new",
+		Callback = function() deepScan() end,
+	})
 	targetDropdown = stealTab:CreateDropdown({
 		Name = "Target Pack",
-		Options = { "Best (auto)" },
-		CurrentOption = { "Best (auto)" },
+		Options = { "Best luck (auto)" },
+		CurrentOption = { "Best luck (auto)" },
 		Flag = "TargetPack",
 		Callback = function(option)
 			local v = type(option) == "table" and option[1] or option
-			selectedTargetLabel = tostring(v or "Best (auto)")
+			selectedTargetLabel = tostring(v or "Best luck (auto)")
 			out("target: " .. selectedTargetLabel)
 		end,
 	})
 	stealTab:CreateButton({
-		Name = "⚡ Steal Best Pack — full cycle",
+		Name = "⚡ Steal Best Luck Pack — full cycle",
 		Callback = function()
-			selectedTargetLabel = "Best (auto)"
-			local packs = scanAndReport()
-			refreshDropdown(packs)
-			runJourney(pickTarget(packs))
+			local P = engine()
+			if not P or busy then out("busy") return end
+			busy = true
+			task.spawn(function()
+				local ok, res = pcall(P.AI.stealBest, true)
+				busy = false
+				out(("steal best: ok=%s state=%s cycles=%s"):format(
+					tostring(ok and res), tostring(P.AI.state), tostring(P.AI.cycleCount)))
+				out(P.AI.status())
+			end)
 		end,
 	})
 	stealTab:CreateButton({
 		Name = "🎯 Steal Selected Pack — full cycle",
 		Callback = function()
-			if selectedTargetLabel == "Best (auto)" then
-				out("pick a pack in Target Pack first (or use Steal Best Pack)")
+			if selectedTargetLabel == "Best luck (auto)" then
+				out("pick a pack in Target Pack first (or use Steal Best Luck Pack)")
 				return
 			end
-			local packs = scanAndReport()
+			local packs = scanAndReport(false)
 			runJourney(pickTarget(packs))
 		end,
 	})
@@ -322,7 +371,11 @@ function HubUI.show()
 	local returnTab = window:CreateTab("Return & Deliver", 4483362458)
 	returnTab:CreateSection("Getting the pack home")
 	returnTab:CreateButton({
-		Name = "🏠 Return Home (navigate to base)",
+		Name = "🏠 Find My Base (ownership check)",
+		Callback = function() findMyBase() end,
+	})
+	returnTab:CreateButton({
+		Name = "🏁 Return Home (navigate to my base)",
 		Callback = function() returnHome() end,
 	})
 	returnTab:CreateButton({
@@ -404,6 +457,10 @@ function HubUI.show()
 	diagTab:CreateButton({
 		Name = "🖨 Print Capabilities & Remotes",
 		Callback = function() printCapabilities() end,
+	})
+	diagTab:CreateButton({
+		Name = "🛰 Deep Scan — new content report",
+		Callback = function() deepScan() end,
 	})
 	diagTab:CreateButton({
 		Name = "👁 Print Observation",

@@ -20,4 +20,7 @@ return {
 	Recovery = require(script.RecoveryManager),
 	LearningMemory = require(script.LearningMemory),
 	Performance = require(script.PerformanceEvaluator),
+	BaseFinder = require(script.BaseFinder),
+	Mover = require(script.Mover),
+	DeepScan = require(script.DeepScan),
 }

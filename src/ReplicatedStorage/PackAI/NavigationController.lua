@@ -1,9 +1,12 @@
---!strict
--- PackAI/NavigationController.lua — adaptive movement along planned routes
--- Follows route waypoints, monitors real progress (displacement, not intent),
--- detects stuck states, aborts and requests re-planning when a route stops
--- working, and never retries a failed route indefinitely (max recalcs then
--- hands control to RecoveryManager).
+--!nonstrict
+-- PackAI/NavigationController.lua — adaptive travel built on Mover
+-- Plans a route (direct / via safe zone / detour) and moves along its
+-- waypoints with the fast Mover core: discrete verified hops, ground snapping,
+-- walk fallback, sidesteps and teleport for long hauls.
+--
+-- A route that stops making progress is abandoned and replaced, up to
+-- MaxRouteRecalcs. Success is only reported when the character was actually
+-- observed at the destination.
 
 local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
@@ -12,72 +15,121 @@ local Config = require(script.Parent:WaitForChild("Config"))
 local Traversal = require(script.Parent:WaitForChild("TraversalAnalyzer"))
 local RoutePlanner = require(script.Parent:WaitForChild("RoutePlanner"))
 local LearningMemory = require(script.Parent:WaitForChild("LearningMemory"))
+local Mover = require(script.Parent:WaitForChild("Mover"))
 
 local LP = Players.LocalPlayer
 local Nav = {}
 
 Nav.active = false
 Nav.currentRoute = nil
-Nav.aborted = false          -- set when navigation gave up; AI reads this
+Nav.aborted = false
 Nav.abortReason = nil
 Nav.recalcsUsed = 0
+Nav.bounds = nil
+Nav.lastArrived = false
 
-local stopCondition: (() -> boolean)? = nil
-local lastProgressPos: Vector3? = nil
-local lastProgressTime = 0
-local currentWaypointIndex = 1
-
-local function hrp(): BasePart?
+local function root()
 	local c = LP and LP.Character
-	return c and (c:FindFirstChild("HumanoidRootPart") :: BasePart?)
+	return c and c:FindFirstChild("HumanoidRootPart")
 end
 
-local function hum(): Humanoid?
-	local c = LP and LP.Character
-	return c and c:FindFirstChildOfClass("Humanoid")
+local function clampToMap(pos)
+	local b = Nav.bounds
+	if not b then return pos end
+	return Vector3.new(
+		math.clamp(pos.X, b.minX, b.maxX),
+		pos.Y,
+		math.clamp(pos.Z, b.minZ, b.maxZ))
 end
 
-local function clampToMap(pos: Vector3): Vector3
-	-- keep inside plausible map bounds if bounds were learned; else passthrough
-	if Nav.bounds then
-		local b = Nav.bounds
-		return Vector3.new(math.clamp(pos.X, b.minX, b.maxX), pos.Y, math.clamp(pos.Z, b.minZ, b.maxZ))
-	end
-	return pos
-end
-
-function Nav.setBounds(minX: number, maxX: number, minZ: number, maxZ: number)
+function Nav.setBounds(minX, maxX, minZ, maxZ)
 	Nav.bounds = { minX = minX, maxX = maxX, minZ = minZ, maxZ = maxZ }
 end
 
--- ============================================================
--- Core: follow a route
--- ============================================================
--- navigate(from, to, context, stopWhen) -> true when reached, false when aborted
-function Nav.navigate(to: Vector3, context: any?, stopWhen: (() -> boolean)?): boolean
-	local root = hrp()
-	if not root then return false end
+-- Rough time budget for a distance, generously padded for detours.
+local function budgetFor(from, to)
+	local dist = (to - from).Magnitude
+	local perSecond = math.max(120, Config.TUNABLES.HopStudsPerSecond * 0.6)
+	return math.clamp(dist / perSecond + 8, 8, 70)
+end
 
-	local startPos = root.Position
-	local t0 = os.clock()
-	local route = RoutePlanner.plan(startPos, clampToMap(to), context)
-	if not route then
-		Nav.abortReason = "no_route"
+-- Follow one route's waypoints.
+local function followRoute(route, destination, stopWhen)
+	local wps = route.waypoints
+	if (wps[#wps] - destination).Magnitude > 2 then
+		wps[#wps + 1] = destination
+	end
+	for i = 1, #wps do
+		if Nav.aborted then return false end
+		local target = clampToMap(wps[i])
+		local r = root()
+		if not r then Nav.abortReason = "no_character" ; return false end
+		local flat = Vector3.new(target.X - r.Position.X, 0, target.Z - r.Position.Z).Magnitude
+		if flat > Config.TUNABLES.WaypointReachRadius then
+			local ok = Mover.travel(target, {
+				arriveRadius = math.min(Config.TUNABLES.WaypointReachRadius, flat),
+				maxTime = budgetFor(r.Position, target),
+				stopWhen = stopWhen,
+				label = route.id,
+			})
+			if not ok then
+				if stopWhen and stopWhen() then return true end
+				return false
+			end
+		end
+	end
+	return true
+end
+
+-- navigate(to, context, stopWhen) -> true when verified at destination
+function Nav.navigate(to, context, stopWhen)
+	local r = root()
+	if not r then
+		Nav.abortReason = "no_character"
 		return false
 	end
+	to = clampToMap(to)
 
 	Nav.active = true
-	Nav.currentRoute = route
 	Nav.aborted = false
 	Nav.abortReason = nil
 	Nav.recalcsUsed = 0
-	currentWaypointIndex = 1
-	stopCondition = stopWhen
-	lastProgressPos = startPos
-	lastProgressTime = os.clock()
+	Nav.lastArrived = false
 
+	local t0 = os.clock()
 	local ok, err = pcall(function()
-		Nav.followRoute(route, to, context, t0)
+		local from = r.Position
+		local route = RoutePlanner.plan(from, to, context)
+		if not route then
+			Nav.abortReason = "no_route"
+			return
+		end
+		Nav.currentRoute = route
+
+		local reached = followRoute(route, to, stopWhen)
+		local tries = 0
+		while not reached and not Nav.aborted and tries < Config.TUNABLES.MaxRouteRecalcs do
+			if stopWhen and stopWhen() then reached = true ; break end
+			tries += 1
+			Nav.recalcsUsed = tries
+			local here = root()
+			if not here then Nav.abortReason = "no_character" ; break end
+			LearningMemory.recordRoute(route.id, false, os.clock() - t0, "stalled")
+			local alt = RoutePlanner.planAlternatives(here.Position, to, route.id, context)
+			if not alt then
+				Nav.abortReason = "no_alternative"
+				break
+			end
+			route = alt
+			Nav.currentRoute = route
+			reached = followRoute(route, to, stopWhen)
+		end
+
+		if reached then
+			LearningMemory.recordRoute(route.id, true, os.clock() - t0)
+		elseif not Nav.abortReason then
+			Nav.abortReason = "stalled"
+		end
 	end)
 	Nav.active = false
 
@@ -87,111 +139,37 @@ function Nav.navigate(to: Vector3, context: any?, stopWhen: (() -> boolean)?): b
 		return false
 	end
 
-	-- final verification: did we ACTUALLY arrive?
-	local finalRoot = hrp()
-	local arrived = finalRoot and (finalRoot.Position - to).Magnitude < 25
-	if arrived then
-		local dur = os.clock() - t0
-		LearningMemory.recordRoute(route.id, true, dur)
-	else
-		LearningMemory.recordRoute(route.id, false, os.clock() - t0, Nav.abortReason)
-	end
-	return arrived or false
+	local final = root()
+	local arrived = final ~= nil and (final.Position - to).Magnitude < (Config.TUNABLES.ArriveRadius + 12)
+	if not arrived and stopWhen and stopWhen() then arrived = true end
+	Nav.lastArrived = arrived
+	if arrived then Nav.abortReason = nil end
+	return arrived
 end
 
-function Nav.followRoute(route: any, to: Vector3, context: any, t0: number)
-	local wps = route.waypoints
-	-- always append exact destination as last waypoint
-	if (wps[#wps] - to).Magnitude > 1 then wps[#wps + 1] = to end
-
-	while currentWaypointIndex <= #wps and not Nav.aborted do
-		local target = clampToMap(wps[currentWaypointIndex])
-		if stopCondition and stopCondition() then return end
-
-		-- per-waypoint movement with stuck detection
-		local reached = Nav.moveToWaypoint(target)
-		if not reached then
-			-- waypoint unreachable: try re-planning from here
-			Nav.recalcsUsed += 1
-			if Nav.recalcsUsed > Config.TUNABLES.MaxRouteRecalcs then
-				Nav.aborted = true
-				Nav.abortReason = "recalc_limit"
-				LearningMemory.push("nav", "recalc limit reached; recovery required")
-				return
-			end
-			LearningMemory.recordRoute(route.id, false, os.clock() - t0, "waypoint_stuck")
-			local root = hrp()
-			if not root then Nav.aborted = true ; return end
-			local alt = RoutePlanner.planAlternatives(root.Position, to, route.id, context)
-			if alt then
-				Nav.currentRoute = alt
-				route = alt
-				currentWaypointIndex = 1
-				wps = alt.waypoints
-				if (wps[#wps] - to).Magnitude > 1 then wps[#wps + 1] = to end
-				lastProgressTime = os.clock()
-			else
-				Nav.aborted = true
-				Nav.abortReason = "no_alternative"
-				return
-			end
-		else
-			currentWaypointIndex += 1
-		end
-	end
-end
-
--- Move toward a single waypoint with progress monitoring.
-function Nav.moveToWaypoint(target: Vector3): boolean
-	local t0 = os.clock()
-	local start = hrp() and hrp().Position
-	lastProgressPos = start
-	lastProgressTime = os.clock()
-
-	while not Nav.aborted do
-		if stopCondition and stopCondition() then return true end
-		local root, hm = hrp(), hum()
-		if not (root and hm) then return false end
-		if root.Position.Y < -200 then
-			Nav.abortReason = "fell"
-			Nav.aborted = true
-			return false
-		end
-
-		local flat = Vector3.new(target.X - root.Position.X, 0, target.Z - root.Position.Z)
-		if flat.Magnitude < Config.TUNABLES.WaypointReachRadius then
-			return true
-		end
-
-		-- stuck detection: no displacement over the window
-		if os.clock() - lastProgressTime > Config.TUNABLES.StuckWindow then
-			if lastProgressPos and (root.Position - lastProgressPos).Magnitude < 3 then
-				return false -- signal re-plan to caller
-			end
-			lastProgressPos = root.Position
-			lastProgressTime = os.clock()
-		end
-		if os.clock() - t0 > Config.TUNABLES.StuckAbortTime
-			and (root.Position - target).Magnitude > flat.Magnitude + 5 then
-			return false
-		end
-
-		-- verified teleport shortcut if available and far
-		if flat.Magnitude > 300 and Traversal.Methods["teleport"] and Traversal.Methods["teleport"].available then
-			if Traversal.tryTeleport(target) then return true end
-		end
-
-		-- standard walk; high speed applied by SpeedKeeper (AIController)
-		pcall(function() hm:MoveTo(Vector3.new(target.X, root.Position.Y, target.Z)) end)
-		task.wait(Config.TUNABLES.NavigationTick)
-	end
-	return false
+-- Move straight to a point without route planning (used for pack approach and
+-- the final step onto a delivery pad).
+function Nav.gotoPoint(to, stopWhen, maxTime)
+	local r = root()
+	if not r then return false end
+	return Mover.travel(clampToMap(to), {
+		stopWhen = stopWhen,
+		maxTime = maxTime or budgetFor(r.Position, to),
+	})
 end
 
 function Nav.cancel()
 	Nav.aborted = true
-	local hm = hum()
-	if hm then pcall(function() hm:MoveTo(hrp() and hrp().Position or Vector3.zero) end) end
+	Nav.abortReason = "cancelled"
+	Mover.cancel()
+end
+
+function Nav.status()
+	return ("nav active=%s route=%s recalcs=%d abort=%s"):format(
+		tostring(Nav.active),
+		Nav.currentRoute and tostring(Nav.currentRoute.id) or "none",
+		Nav.recalcsUsed or 0,
+		tostring(Nav.abortReason))
 end
 
 return Nav

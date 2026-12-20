@@ -15,12 +15,12 @@ local Config = {}
 -- Tunables (safe defaults; override via Config.apply(overrides))
 -- ============================================================
 Config.TUNABLES = {
-	DecisionInterval = 0.35,       -- seconds between AI brain ticks
-	ObservationInterval = 0.15,    -- seconds between environment snapshots
-	NavigationTick = 0.05,         -- seconds between navigation corrections
-	StuckWindow = 2.5,             -- seconds with no displacement => stuck
-	StuckAbortTime = 8.0,          -- seconds with no displacement => abort route
-	WaypointReachRadius = 7,       -- studs; waypoint considered reached
+	DecisionInterval = 0.1,        -- seconds between AI brain ticks (fast)
+	ObservationInterval = 0.1,     -- seconds between environment snapshots
+	NavigationTick = 0.0,          -- 0 = frame-paced (RunService.Heartbeat)
+	StuckWindow = 1.2,             -- seconds with no displacement => stuck
+	StuckAbortTime = 4.0,          -- seconds with no displacement => abort route
+	WaypointReachRadius = 8,       -- studs; waypoint considered reached
 	MaxRouteRecalcs = 12,          -- per journey before recovery is forced
 	MaxAcquireAttempts = 3,        -- per pack per session
 	MaxRecoveryAttempts = 4,       -- per failure before objective abandoned
@@ -30,9 +30,29 @@ Config.TUNABLES = {
 	PersistLearning = false,       -- true only if writefile/readfile detected
 	LearningSavePath = "PackAI_Memory.json",
 	MaxMemoryEntries = 400,        -- prune oldest beyond this
-	BlacklistSeconds = 20,         -- target unavailable window after hard fail
+	BlacklistSeconds = 8,          -- target unavailable window after hard fail
 	ThreatPenaltyWeight = 0.55,    -- route scoring: enemy proximity weight
 	ObstructionPenaltyPerBlocked = 120,
+
+	-- ==== fast movement (Mover) ====
+	HopStep = 150,                 -- studs per discrete hop
+	SingleHopMax = 200,            -- largest permitted single hop
+	HopStudsPerSecond = 900,       -- movement budget (hops are rate-limited)
+	ArriveRadius = 7,              -- studs; treated as arrived
+	MaxBlockedFrames = 4,          -- blocked hops before sidestep/abort
+	SideStepStuds = 40,            -- how far to try slipping around geometry
+	WalkSpeedOverride = nil,       -- number; nil = use detected game maximum
+	TeleportMinDistance = 500,     -- only try a verified return remote past this
+
+	-- ==== interaction timing ====
+	AcquireVerifyTime = 1.4,       -- seconds allowed for a steal to confirm
+	DeliveryThrottle = 0.12,       -- min seconds between placement attempts
+	DeliveryVerifyTime = 2.5,      -- seconds allowed for a placement to confirm
+
+	-- ==== base / scan ====
+	BaseCacheSeconds = 4,          -- own-plot cache lifetime
+	DeepScanLimit = 60000,         -- max instances walked by DeepScan
+	DeepScanStreamWait = 1.2,      -- seconds to wait after streaming requests
 }
 
 -- ============================================================
