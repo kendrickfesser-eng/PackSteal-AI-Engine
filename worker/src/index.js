@@ -378,11 +378,11 @@ const TOOLS = [
 
 async function handleMcp(request, env) {
   if (request.method === "GET") {
-    // Optional server -> client SSE stream; POST works without it.
-    return new Response(": delta-agent\n\n", {
-      status: 200,
-      headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store", ...CORS },
-    });
+    // No server-initiated SSE stream; tell the client to use POST only.
+    return new Response(null, { status: 405, headers: { Allow: "POST, OPTIONS", ...CORS } });
+  }
+  if (request.method === "DELETE") {
+    return new Response(null, { status: 204, headers: CORS });
   }
   if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
 
