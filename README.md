@@ -172,6 +172,19 @@ no Rayfield, no PackAI dependency. Run it from an executor:
   (`HH:MM:SS  …`) with a live clock and LIVE / IDLE dot; RESCAN re-runs the scan.
 * **COPY** — copies the full text report (stats, bypass list, remotes, interactions,
   check scripts, hot remotes) to the clipboard to paste back for analysis.
+* **Fire a remote** — tap a remote card to open the sheet: type arguments (comma
+  separated Lua values) and press FIRE (FireServer) or INVOKE (InvokeServer); the
+  reply or the error shows on the sheet and arguments are remembered per remote.
+* **Live spy** — the SPY button in the console header hooks `__namecall`
+  (hookmetamethod); every FireServer / InvokeServer / Fire / Invoke call streams
+  into the console and bumps a `callN` counter on the card. Tap SPY again to unhook.
+* **New remotes** — `game.DescendantAdded` catches remotes created after the scan
+  and adds them with a NEW badge, no RESCAN needed (badges: NEW / SAVED / OUT / HOT
+  / ×listeners / callN).
+* **Copy one path** — hold a remote card (0.45s) to copy just its path, with a
+  short COPIED flash on the card.
+* **Saved scan** — each scan is written to `vpz_last_scan.txt`; on the next launch
+  a SAVED SCAN card offers to reload it (rows marked SAVED; firing needs RESCAN).
 * **Mobile** — the window scales to the viewport, touch-drag on the top bar, 34px
   buttons, and a VPZ bubble brings the window back after minimize (× closes,
   RightControl toggles).

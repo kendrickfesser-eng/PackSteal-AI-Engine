@@ -180,6 +180,7 @@ local API_PROBES = {
 local function newScan()
 	return {
 		remotes = {},
+		remoteSeen = {},
 		prompts = {},
 		clickers = {},
 		checkScripts = {},
@@ -268,6 +269,7 @@ local function isCheckName(name)
 end
 
 local function addRemote(scan, inst, outside, class)
+	if scan.remoteSeen and scan.remoteSeen[inst] then return scan.remoteSeen[inst] end
 	class = class or "RemoteEvent"
 	local name = "?"
 	pcall(function() name = tostring(inst.Name) end)
@@ -283,7 +285,8 @@ local function addRemote(scan, inst, outside, class)
 		if parent then parentClass = tostring(parent.ClassName) end
 	end)
 	local hotWord = hotWordFor(name)
-	scan.remotes[#scan.remotes + 1] = {
+	local rec = {
+		inst = inst,
 		class = class,
 		name = name,
 		path = path,
@@ -292,7 +295,13 @@ local function addRemote(scan, inst, outside, class)
 		outside = outside == true,
 		hot = hotWord ~= nil,
 		hotWord = hotWord,
+		calls = 0,
+		new = false,
+		saved = false,
 	}
+	scan.remotes[#scan.remotes + 1] = rec
+	if scan.remoteSeen then scan.remoteSeen[inst] = rec end
+	return rec
 end
 
 local function addPrompt(scan, inst)
@@ -714,6 +723,110 @@ local function buildReport(scan)
 	return table.concat(lines, "\n")
 end
 
+-- ---- last scan on disk ---------------------------------------------------
+local SAVE_FILE = "vpz_last_scan.txt"
+
+local function splitTabs(line)
+	local parts = {}
+	local text = line .. "\t"
+	local pos = 1
+	while true do
+		local s, e = text:find("\t", pos, true)
+		if not s then break end
+		parts[#parts + 1] = text:sub(pos, s - 1)
+		pos = e + 1
+	end
+	return parts
+end
+
+local function saveScanToDisk(scan)
+	if type(writefile) ~= "function" or not scan then return false end
+	local out = {}
+	local add = function(line) out[#out + 1] = line end
+	add("VPZSAVE 1")
+	add("place\t" .. tostring(game.PlaceId))
+	add("time\t" .. os.date("%Y-%m-%d %H:%M:%S"))
+	add("executor\t" .. tostring(scan.executor or "?"))
+	add("nodes\t" .. tostring((scan.nodes or 0) + (scan.extraNodes or 0)))
+	local count = 0
+	for _, r in ipairs(scan.remotes) do
+		local flags = {}
+		if r.outside then flags[#flags + 1] = "OUTSIDE" end
+		if r.hot then flags[#flags + 1] = "HOT" end
+		if r.listeners then flags[#flags + 1] = "listeners=" .. tostring(r.listeners) end
+		add("R\t" .. tostring(r.class) .. "\t" .. tostring(r.path) .. "\t" .. tostring(r.parentClass or "nil") .. "\t" .. table.concat(flags, ","))
+		count = count + 1
+		if count >= 500 then break end
+	end
+	for _, f in ipairs(scan.bypass) do
+		add("B\t" .. tostring(f.state) .. "\t" .. tostring(f.title) .. "\t" .. tostring(f.detail))
+	end
+	return pcall(writefile, SAVE_FILE, table.concat(out, "\n"))
+end
+
+local function loadScanFromDisk()
+	if type(readfile) ~= "function" then return nil end
+	local ok, content = pcall(readfile, SAVE_FILE)
+	if not ok or type(content) ~= "string" or #content == 0 then return nil end
+	local lines = {}
+	for line in (content .. "\n"):gmatch("([^\n]*)\n") do lines[#lines + 1] = line end
+	if lines[1] ~= "VPZSAVE 1" then return nil end
+	local scan = newScan()
+	scan.saved = true
+	scan.endedAt = os.clock()
+	scan.elapsed = nil
+	scan.savedPlace = "?"
+	scan.savedTime = "?"
+	for i = 2, #lines do
+		local parts = splitTabs(lines[i])
+		local tag = parts[1]
+		if tag == "place" then
+			scan.savedPlace = tostring(parts[2] or "?")
+		elseif tag == "time" then
+			scan.savedTime = tostring(parts[2] or "?")
+		elseif tag == "executor" then
+			scan.executor = tostring(parts[2] or "?")
+		elseif tag == "nodes" then
+			scan.nodes = tonumber(parts[2]) or 0
+		elseif tag == "R" then
+			local class = tostring(parts[2] or "RemoteEvent")
+			local path = tostring(parts[3] or "?")
+			local rec = {
+				inst = nil,
+				class = class,
+				name = tostring(path:match("([^%.]+)$") or path),
+				path = path,
+				parentClass = tostring(parts[4] or "nil"),
+				listeners = nil,
+				outside = false,
+				hot = false,
+				hotWord = nil,
+				calls = 0,
+				new = false,
+				saved = true,
+			}
+			for flag in ((parts[5] or "") .. ","):gmatch("([^,]*),") do
+				if flag == "OUTSIDE" then
+					rec.outside = true
+				elseif flag == "HOT" then
+					rec.hot = true
+				elseif flag:sub(1, 10) == "listeners=" then
+					rec.listeners = tonumber(flag:sub(11))
+				end
+			end
+			scan.remotes[#scan.remotes + 1] = rec
+		elseif tag == "B" then
+			pushFinding(scan, parts[3] or "?", parts[4] or "", parts[2] or "info")
+		end
+	end
+	local hotCount = 0
+	for _, r in ipairs(scan.remotes) do
+		if r.hot then hotCount = hotCount + 1 end
+	end
+	scan.hotCount = hotCount
+	return scan
+end
+
 -- ============================================================
 -- 4. UI KIT
 -- ============================================================
@@ -771,6 +884,11 @@ local keyCode = Enum.KeyCode.RightControl
 local dragging = false
 local dragStart = nil
 local dragOrigin = nil
+local spy = { active = false, calls = 0, index = nil, restore = nil }
+local openSheet
+local closeSheet
+local toggleSpy
+local loadOffer
 
 local function track(conn)
 	connections[#connections + 1] = conn
@@ -778,6 +896,11 @@ local function track(conn)
 end
 
 local function destroyHub()
+	if spy.active then
+		if spy.restore then pcall(spy.restore) end
+		spy.restore = nil
+		spy.active = false
+	end
 	for _, conn in ipairs(connections) do
 		pcall(function() conn:Disconnect() end)
 	end
@@ -878,13 +1001,165 @@ local function updateChips()
 	end
 end
 
+-- ---- badges + spy ---------------------------------------------------------
+local function badgeTextFor(r)
+	local badges = {}
+	if r.new then badges[#badges + 1] = "NEW" end
+	if r.saved then badges[#badges + 1] = "SAVED" end
+	if r.outside then badges[#badges + 1] = "OUT" end
+	if r.hot then badges[#badges + 1] = "HOT" end
+	if r.listeners then badges[#badges + 1] = "×" .. tostring(r.listeners) end
+	if (r.calls or 0) > 0 then badges[#badges + 1] = "call" .. tostring(r.calls) end
+	return #badges > 0 and table.concat(badges, " ") or ""
+end
+
+local function badgeColorFor(r)
+	if r.outside then return COLOR.cyan end
+	if r.new then return COLOR.green end
+	if r.hot or (r.listeners or 0) > 0 or (r.calls or 0) > 0 then return COLOR.amber end
+	return COLOR.muted
+end
+
+local function updateCardBadge(r)
+	local label = r._badge
+	if label and label.Parent ~= nil then
+		label.Text = badgeTextFor(r)
+		label.TextColor3 = badgeColorFor(r)
+	end
+end
+
+local function briefArgs(pack)
+	local n = pack.n or #pack
+	if n == 0 then return "()" end
+	local parts = {}
+	for i = 1, math.min(n, 4) do
+		local v = pack[i]
+		local t = type(v)
+		if t == "string" then
+			local s = v
+			if #s > 32 then s = s:sub(1, 32) .. "…" end
+			parts[i] = string.format("%q", s)
+		elseif t == "table" then
+			parts[i] = "{table}"
+		else
+			parts[i] = tostring(v)
+		end
+	end
+	if n > 4 then parts[#parts + 1] = "+" .. tostring(n - 4) end
+	return "(" .. table.concat(parts, ", ") .. ")"
+end
+
+local function spyRecord(inst, method, pack)
+	local scan = ui.scan
+	if not scan then return end
+	local record = spy.index and spy.index[inst]
+	if not record then
+		local okP, path = pcall(function() return inst:GetFullName() end)
+		if okP and type(path) == "string" then
+			for _, r in ipairs(scan.remotes) do
+				if r.path == path then
+					record = r
+					break
+				end
+			end
+			if record and spy.index then spy.index[inst] = record end
+		end
+	end
+	local name = "?"
+	if record then
+		name = record.name
+		record.calls = (record.calls or 0) + 1
+		updateCardBadge(record)
+	else
+		local okN, n = pcall(function() return tostring(inst.Name) end)
+		if okN then name = n end
+	end
+	spy.calls = spy.calls + 1
+	log(("spy · %s:%s %s"):format(tostring(name), tostring(method), briefArgs(pack)), "green")
+end
+
+local function refreshSpyButton()
+	if not ui.spyBtn then return end
+	if spy.active then
+		ui.spyBtn.BackgroundColor3 = COLOR.green
+		ui.spyBtn.TextColor3 = COLOR.bg
+		ui.spyBtn.Text = "SPY ON"
+	else
+		ui.spyBtn.BackgroundColor3 = COLOR.raised
+		ui.spyBtn.TextColor3 = COLOR.muted
+		ui.spyBtn.Text = "SPY"
+	end
+end
+
+local function startSpy()
+	if spy.active then return end
+	local hookMM = getFn("hookmetamethod")
+	local getNCM = getFn("getnamecallmethod")
+	if not hookMM or not getNCM then
+		log("spy · hookmetamethod / getnamecallmethod missing in this executor", "red")
+		return
+	end
+	spy.index = {}
+	if ui.scan then
+		for _, r in ipairs(ui.scan.remotes) do
+			if r.inst then spy.index[r.inst] = r end
+		end
+	end
+	local old
+	local wrapper = function(self, ...)
+		local okM, method = pcall(getNCM)
+		if okM and (method == "FireServer" or method == "InvokeServer" or method == "Fire" or method == "Invoke") then
+			pcall(function()
+				local pack = { n = select("#", ...), ... }
+				spyRecord(self, method, pack)
+			end)
+		end
+		return old(self, ...)
+	end
+	local newc = getFn("newcclosure")
+	if newc then
+		local okW, wrapped = pcall(newc, wrapper)
+		if okW and type(wrapped) == "function" then wrapper = wrapped end
+	end
+	local okH, original = pcall(hookMM, game, "__namecall", wrapper)
+	if not okH or type(original) ~= "function" then
+		log("spy · hookmetamethod failed · " .. tostring(original), "red")
+		return
+	end
+	old = original
+	spy.restore = function()
+		pcall(hookMM, game, "__namecall", old)
+	end
+	spy.active = true
+	spy.calls = 0
+	log("spy on · watching FireServer / InvokeServer / Fire / Invoke", "green")
+end
+
+local function stopSpy()
+	if not spy.active then return end
+	if spy.restore then pcall(spy.restore) end
+	spy.restore = nil
+	spy.active = false
+	log(("spy off · %d call%s seen"):format(spy.calls, spy.calls == 1 and "" or "s"), "muted")
+end
+
+toggleSpy = function()
+	if spy.active then
+		stopSpy()
+	else
+		startSpy()
+	end
+	refreshSpyButton()
+end
+
 -- ---- list rows ------------------------------------------------------------
 local function addRemoteRow(r, order)
-	local card = new("Frame", {
+	local card = new("TextButton", {
 		Parent = ui.listView, Name = "Card", LayoutOrder = order,
 		Size = UDim2.fromOffset(CARD_W, 44),
 		BackgroundTransparency = 0, BorderSizePixel = 0,
 		BackgroundColor3 = COLOR.surface,
+		AutoButtonColor = false, Text = "",
 	})
 	corner(card, 8)
 	local edge = COLOR.line
@@ -916,28 +1191,24 @@ local function addRemoteRow(r, order)
 	})
 	corner(tagLabel, 4)
 
-	local badges = {}
-	if r.outside then badges[#badges + 1] = "OUT" end
-	if r.hot then badges[#badges + 1] = "HOT" end
-	if r.listeners then badges[#badges + 1] = "×" .. tostring(r.listeners) end
-	local badgeText = #badges > 0 and table.concat(badges, " ") or ""
-
 	local badgeLabel = new("TextLabel", {
 		Parent = card,
 		AnchorPoint = Vector2.new(1, 0),
 		Position = UDim2.new(1, -8, 0, 7),
-		Size = UDim2.fromOffset(86, 15),
+		Size = UDim2.fromOffset(120, 15),
 		BackgroundTransparency = 1,
 		Font = Enum.Font.Code, TextSize = 9,
-		Text = badgeText,
+		Text = badgeTextFor(r),
 		TextXAlignment = Enum.TextXAlignment.Right,
-		TextColor3 = (r.outside and COLOR.cyan) or ((r.hot or (r.listeners or 0) > 0) and COLOR.amber) or COLOR.muted,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = badgeColorFor(r),
 	})
+	r._badge = badgeLabel
 
 	local nameLabel = new("TextLabel", {
 		Parent = card,
 		Position = UDim2.fromOffset(60, 6),
-		Size = UDim2.fromOffset(CARD_W - 60 - 90, 17),
+		Size = UDim2.fromOffset(CARD_W - 60 - 126, 17),
 		BackgroundTransparency = 1,
 		Font = Enum.Font.GothamSemibold, TextSize = 13,
 		Text = tostring(r.name), TextXAlignment = Enum.TextXAlignment.Left,
@@ -955,6 +1226,39 @@ local function addRemoteRow(r, order)
 		TextTruncate = Enum.TextTruncate.AtEnd,
 		TextColor3 = COLOR.muted,
 	})
+
+	local pressStart = nil
+	card.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			pressStart = os.clock()
+		end
+	end)
+	card.Activated:Connect(function()
+		local held = pressStart and (os.clock() - pressStart) or 0
+		pressStart = nil
+		if held >= 0.45 then
+			if copyText(r.path) then
+				badgeLabel.Text = "COPIED"
+				badgeLabel.TextColor3 = COLOR.green
+				task.delay(1.2, function()
+					if badgeLabel.Parent ~= nil then
+						updateCardBadge(r)
+					end
+				end)
+				log("copied path · " .. tostring(r.path), "green")
+			else
+				log("clipboard failed", "red")
+			end
+		else
+			openSheet(r)
+		end
+	end)
+	card.MouseEnter:Connect(function()
+		card.BackgroundColor3 = COLOR.raised
+	end)
+	card.MouseLeave:Connect(function()
+		card.BackgroundColor3 = COLOR.surface
+	end)
 
 	return card
 end
@@ -1014,6 +1318,54 @@ local function addFindingRow(f, order)
 	return card
 end
 
+local function addOfferRow(offer, order)
+	local card = new("TextButton", {
+		Parent = ui.listView, Name = "Card", LayoutOrder = order,
+		Size = UDim2.fromOffset(CARD_W, 46),
+		BackgroundTransparency = 0, BorderSizePixel = 0,
+		BackgroundColor3 = COLOR.surface,
+		AutoButtonColor = false, Text = "",
+	})
+	corner(card, 8)
+	stroke(card, COLOR.amber, 1)
+
+	local dot = new("Frame", {
+		Parent = card,
+		Position = UDim2.fromOffset(10, 20),
+		Size = UDim2.fromOffset(6, 6),
+		BackgroundTransparency = 0, BorderSizePixel = 0,
+		BackgroundColor3 = COLOR.amber,
+	})
+	corner(dot, 3)
+
+	local title = new("TextLabel", {
+		Parent = card,
+		Position = UDim2.fromOffset(24, 6),
+		Size = UDim2.fromOffset(CARD_W - 34, 17),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamSemibold, TextSize = 12,
+		Text = "SAVED SCAN · place " .. tostring(offer.savedPlace or "?"),
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = COLOR.text,
+	})
+
+	local sub = new("TextLabel", {
+		Parent = card,
+		Position = UDim2.fromOffset(24, 25),
+		Size = UDim2.fromOffset(CARD_W - 34, 13),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.Code, TextSize = 10,
+		Text = ("tap to load · %s · %d remotes"):format(tostring(offer.savedTime or "?"), #offer.remotes),
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = COLOR.amber,
+	})
+
+	card.Activated:Connect(function() loadOffer() end)
+	return card
+end
+
 local function clearList()
 	if not ui.listView then return end
 	for _, child in ipairs(ui.listView:GetChildren()) do
@@ -1027,6 +1379,12 @@ local function rebuildList()
 	local scan = ui.scan
 	local order = 0
 	local count = 0
+
+	if ui.offer and ui.filter == "remotes" then
+		order = order + 1
+		addOfferRow(ui.offer, order)
+		count = count + 1
+	end
 
 	if scan then
 		if ui.filter == "bypass" then
@@ -1082,6 +1440,31 @@ local function refreshAll()
 	rebuildList()
 end
 
+local refreshQueued = false
+local function queueRefresh()
+	if refreshQueued then return end
+	refreshQueued = true
+	task.delay(0.35, function()
+		refreshQueued = false
+		if ui.listView then refreshAll() end
+	end)
+end
+
+local function onRemoteAdded(inst)
+	local scan = ui.scan
+	if not scan then return end
+	local okC, class = pcall(function() return inst.ClassName end)
+	if not okC or type(class) ~= "string" or not REMOTE_TAG[class] then return end
+	if scan.remoteSeen and scan.remoteSeen[inst] then return end
+	local rec = addRemote(scan, inst, false, class)
+	if not rec then return end
+	rec.new = true
+	log(("new remote · [%s] %s"):format(class, rec.path), "amber")
+	updateChips()
+	updateStats()
+	queueRefresh()
+end
+
 -- ---- copy report ----------------------------------------------------------
 local function copyReport()
 	if not ui.scan then return end
@@ -1100,12 +1483,162 @@ local function copyReport()
 	end
 end
 
+-- ---- fire sheet -----------------------------------------------------------
+local fireMemory = {}
+
+local function parseArgs(text)
+	local raw = tostring(text or "")
+	if raw:match("^%s*$") then return {} end
+	local chunk, err = loadstring("return {" .. raw .. "}", "VPZArgs")
+	if not chunk then
+		error("arguments: " .. tostring(err))
+	end
+	local ok, args = pcall(chunk)
+	if not ok then
+		error("arguments: " .. tostring(args))
+	end
+	if type(args) ~= "table" then
+		error("arguments must be Lua values, comma separated")
+	end
+	return args
+end
+
+local function describeValue(v)
+	local t = type(v)
+	if t == "string" then
+		local s = v
+		if #s > 160 then s = s:sub(1, 160) .. "…" end
+		return string.format("%q", s)
+	end
+	if t == "table" then
+		local ok, count = pcall(function() return #v end)
+		if ok and type(count) == "number" then return "table(" .. tostring(count) .. ")" end
+		return "table"
+	end
+	local ok, text = pcall(tostring, v)
+	if ok then return tostring(text) end
+	return t
+end
+
+local function remoteCall(r, args)
+	local inst = r.inst
+	if not inst then error("remote not in memory — press RESCAN first") end
+	local unpacker = table.unpack or unpack
+	local n = #args
+	if r.class == "RemoteEvent" or r.class == "UnreliableRemoteEvent" then
+		inst:FireServer(unpacker(args, 1, n))
+		return "fired"
+	elseif r.class == "RemoteFunction" then
+		return inst:InvokeServer(unpacker(args, 1, n))
+	elseif r.class == "BindableEvent" then
+		inst:Fire(unpacker(args, 1, n))
+		return "fired"
+	elseif r.class == "BindableFunction" then
+		return inst:Invoke(unpacker(args, 1, n))
+	end
+	error("unknown remote class " .. tostring(r.class))
+end
+
+local function setSheetResult(ok, text)
+	if not ui.resultLabel then return end
+	ui.resultLabel.Text = tostring(text or "")
+	ui.resultLabel.TextColor3 = ok and COLOR.green or COLOR.red
+end
+
+local function doFire()
+	local r = ui.sheetRemote
+	if not r then return end
+	local text = ""
+	if ui.argsBox then text = tostring(ui.argsBox.Text or "") end
+	fireMemory[r.path] = text
+	if not r.inst then
+		setSheetResult(false, "remote not in memory (saved scan) — press RESCAN first")
+		return
+	end
+	local okParse, args = pcall(parseArgs, text)
+	if not okParse then
+		setSheetResult(false, tostring(args))
+		return
+	end
+	local isFn = r.class == "RemoteFunction" or r.class == "BindableFunction"
+	if ui.resultLabel then
+		ui.resultLabel.Text = isFn and "invoking…" or "firing…"
+		ui.resultLabel.TextColor3 = COLOR.muted
+	end
+	log(("%s · %s · args %s"):format(isFn and "invoke" or "fire", tostring(r.name), text ~= "" and ("(" .. text .. ")") or "(none)"), "cyan")
+	task.spawn(function()
+		local packed = { pcall(remoteCall, r, args) }
+		if packed[1] ~= true then
+			local errText = tostring(packed[2] or "unknown error")
+			setSheetResult(false, errText)
+			log(("error · %s · %s"):format(tostring(r.name), errText), "red")
+			return
+		end
+		if isFn then
+			if #packed <= 1 then
+				setSheetResult(true, "returned nothing")
+			else
+				local parts = {}
+				for i = 2, #packed do
+					parts[#parts + 1] = describeValue(packed[i])
+				end
+				setSheetResult(true, "returned: " .. table.concat(parts, ", "))
+			end
+		else
+			setSheetResult(true, "fired · " .. os.date("%H:%M:%S"))
+		end
+	end)
+end
+
+openSheet = function(r)
+	if not ui.sheet or not r then return end
+	ui.sheetRemote = r
+	if ui.sheetTag then ui.sheetTag.Text = REMOTE_TAG[r.class] or "REMOTE" end
+	if ui.sheetName then ui.sheetName.Text = tostring(r.name) end
+	if ui.sheetPath then ui.sheetPath.Text = tostring(r.path) end
+	if ui.argsBox then ui.argsBox.Text = fireMemory[r.path] or "" end
+	local isFn = r.class == "RemoteFunction" or r.class == "BindableFunction"
+	if ui.actionBtn then ui.actionBtn.Text = isFn and "INVOKE" or "FIRE" end
+	if ui.resultLabel then
+		if r.inst then
+			ui.resultLabel.Text = isFn and "InvokeServer · returns the server reply" or "FireServer · sends the arguments to the server"
+			ui.resultLabel.TextColor3 = COLOR.muted
+		else
+			ui.resultLabel.Text = "saved scan · no live instance — press RESCAN to fire this remote"
+			ui.resultLabel.TextColor3 = COLOR.amber
+		end
+	end
+	ui.sheet.Visible = true
+end
+
+closeSheet = function()
+	if ui.sheetRemote and ui.argsBox then
+		fireMemory[ui.sheetRemote.path] = tostring(ui.argsBox.Text or "")
+	end
+	if ui.sheet then ui.sheet.Visible = false end
+	ui.sheetRemote = nil
+end
+
+loadOffer = function()
+	if not ui.offer then return end
+	local saved = ui.offer
+	ui.offer = nil
+	ui.scan = saved
+	ui.filter = "remotes"
+	styleChips()
+	setStatus("SAVED", "amber")
+	log(("saved scan loaded · %d remotes · place %s"):format(#saved.remotes, tostring(saved.savedPlace or "?")), "amber")
+	refreshAll()
+	if ui.statTime then ui.statTime.Text = "saved" end
+end
+
 -- ---- scan runner ----------------------------------------------------------
 local function startScan()
 	if scanning then return end
 	scanning = true
 	local scan = newScan()
 	ui.scan = scan
+	ui.offer = nil
 	ui.filter = "remotes"
 	styleChips()
 	setStatus("SCANNING", "amber")
@@ -1123,6 +1656,9 @@ local function startScan()
 		if ok then
 			setStatus("COMPLETE", "green")
 			log(("scan done · %s · %d remotes · %d bypass"):format(fmtSec(scan.elapsed), #scan.remotes, countGood(scan)), "green")
+			if saveScanToDisk(scan) then
+				log("scan saved · " .. SAVE_FILE, "dim")
+			end
 		else
 			setStatus("ERROR", "red")
 			log("scan error · " .. tostring(err), "red")
@@ -1455,6 +1991,21 @@ local function buildUI()
 	})
 	ui.clock = clock
 
+	local spyBtn = new("TextButton", {
+		Parent = console,
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -78, 0, 12),
+		Size = UDim2.fromOffset(54, 22),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.raised,
+		Font = Enum.Font.GothamSemibold, TextSize = 9, Text = "SPY",
+		TextColor3 = COLOR.muted,
+	})
+	corner(spyBtn, 6)
+	stroke(spyBtn, COLOR.line, 1)
+	spyBtn.Activated:Connect(function() toggleSpy() end)
+	ui.spyBtn = spyBtn
+
 	local copyBtn = new("TextButton", {
 		Parent = console,
 		AnchorPoint = Vector2.new(1, 0.5),
@@ -1495,6 +2046,149 @@ local function buildUI()
 	ui.logOrder = 0
 	autoCanvas(consoleScroll, consoleLayout)
 
+	-- fire sheet (covers everything below the top bar) -------------------------
+	local sheet = new("Frame", {
+		Parent = root, Name = "Sheet", Visible = false,
+		Position = UDim2.fromOffset(0, TOP_H + 1),
+		Size = UDim2.new(1, 0, 1, -(TOP_H + 1)),
+		BackgroundTransparency = 0, BorderSizePixel = 0,
+		BackgroundColor3 = COLOR.bg,
+		ClipsDescendants = true,
+	})
+	ui.sheet = sheet
+
+	local sheetTag = new("TextLabel", {
+		Parent = sheet,
+		Position = UDim2.fromOffset(12, 12),
+		Size = UDim2.fromOffset(46, 16),
+		BackgroundTransparency = 0, BorderSizePixel = 0,
+		BackgroundColor3 = COLOR.raised,
+		Font = Enum.Font.Code, TextSize = 9, Text = "REMOTE",
+		TextColor3 = COLOR.cyan,
+	})
+	corner(sheetTag, 4)
+	ui.sheetTag = sheetTag
+
+	local sheetName = new("TextLabel", {
+		Parent = sheet, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(64, 6),
+		Size = UDim2.fromOffset(260, 22),
+		Font = Enum.Font.GothamSemibold, TextSize = 14, Text = "",
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = COLOR.text,
+	})
+	ui.sheetName = sheetName
+
+	local sheetClosed = new("TextButton", {
+		Parent = sheet,
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -8, 0, 6),
+		Size = UDim2.fromOffset(34, 34),
+		BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false,
+		Font = Enum.Font.Gotham, TextSize = 18, Text = "×",
+		TextColor3 = COLOR.muted,
+	})
+	corner(sheetClosed, 8)
+	sheetClosed.Activated:Connect(function() closeSheet() end)
+
+	local sheetPath = new("TextLabel", {
+		Parent = sheet, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 30),
+		Size = UDim2.fromOffset(340, 14),
+		Font = Enum.Font.Code, TextSize = 10, Text = "",
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = COLOR.muted,
+	})
+	ui.sheetPath = sheetPath
+
+	local argsTitle = new("TextLabel", {
+		Parent = sheet, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 58),
+		Size = UDim2.fromOffset(396, 14),
+		Font = Enum.Font.Code, TextSize = 9,
+		Text = "ARGS · COMMA SEPARATED LUA VALUES",
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextColor3 = COLOR.dim,
+	})
+
+	local argsBox = new("TextBox", {
+		Parent = sheet,
+		Position = UDim2.fromOffset(12, 76),
+		Size = UDim2.fromOffset(396, 104),
+		BackgroundTransparency = 0, BorderSizePixel = 0,
+		BackgroundColor3 = COLOR.surface,
+		Font = Enum.Font.Code, TextSize = 12,
+		PlaceholderText = "1, \"text\", {a = 2}",
+		PlaceholderColor3 = COLOR.dim,
+		ClearTextOnFocus = false,
+		MultiLine = true, TextWrapped = true,
+		Text = "", TextColor3 = COLOR.text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top,
+	})
+	corner(argsBox, 8)
+	stroke(argsBox, COLOR.line, 1)
+	ui.argsBox = argsBox
+
+	local actionBtn = new("TextButton", {
+		Parent = sheet,
+		Position = UDim2.fromOffset(12, 192),
+		Size = UDim2.fromOffset(170, 40),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.cyan,
+		Font = Enum.Font.GothamBold, TextSize = 12, Text = "FIRE",
+		TextColor3 = COLOR.bg,
+	})
+	corner(actionBtn, 8)
+	actionBtn.Activated:Connect(function() doFire() end)
+	ui.actionBtn = actionBtn
+
+	local clearBtn = new("TextButton", {
+		Parent = sheet,
+		Position = UDim2.fromOffset(192, 192),
+		Size = UDim2.fromOffset(84, 40),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.raised,
+		Font = Enum.Font.GothamSemibold, TextSize = 10, Text = "CLEAR",
+		TextColor3 = COLOR.muted,
+	})
+	corner(clearBtn, 8)
+	stroke(clearBtn, COLOR.line, 1)
+	clearBtn.Activated:Connect(function()
+		if ui.argsBox then
+			ui.argsBox.Text = ""
+			if ui.sheetRemote then fireMemory[ui.sheetRemote.path] = "" end
+			pcall(function() ui.argsBox:CaptureFocus() end)
+		end
+	end)
+
+	local resultLabel = new("TextLabel", {
+		Parent = sheet, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 244),
+		Size = UDim2.fromOffset(396, 122),
+		Font = Enum.Font.Code, TextSize = 11, Text = "",
+		TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top,
+		TextColor3 = COLOR.muted,
+		ClipsDescendants = true,
+	})
+	ui.resultLabel = resultLabel
+
+	local sheetHint = new("TextLabel", {
+		Parent = sheet, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 372),
+		Size = UDim2.fromOffset(396, 14),
+		Font = Enum.Font.Code, TextSize = 9,
+		Text = "FIRE = FireServer · INVOKE = InvokeServer · hold a card to copy its path",
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = COLOR.dim,
+	})
+
+	refreshSpyButton()
 	setLive(false)
 	setWindowVisible(true)
 end
@@ -1541,6 +2235,9 @@ local function startInput()
 	if camera then
 		track(camera:GetPropertyChangedSignal("ViewportSize"):Connect(function() fitWindow() end))
 	end
+
+	local okAdded, addedConn = pcall(function() return game.DescendantAdded:Connect(onRemoteAdded) end)
+	if okAdded and addedConn then track(addedConn) end
 end
 
 local function boot()
@@ -1581,7 +2278,17 @@ local function boot()
 	end)
 
 	print("[VPZ] hub ready — scanner tab")
-	startScan()
+	local saved = loadScanFromDisk()
+	if saved and #saved.remotes > 0 then
+		ui.offer = saved
+		log(("saved scan found · place %s · %s — tap the SAVED card or press RESCAN"):format(
+			tostring(saved.savedPlace or "?"), tostring(saved.savedTime or "?")), "amber")
+		setStatus("SAVED", "amber")
+		updateChips()
+		rebuildList()
+	else
+		startScan()
+	end
 end
 
 boot()
