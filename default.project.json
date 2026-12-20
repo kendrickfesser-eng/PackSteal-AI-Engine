@@ -1,0 +1,27 @@
+{
+	"name": "PackSteal AI Engine",
+	"tree": {
+		"$className": "DataModel",
+		"ReplicatedStorage": {
+			"$className": "ReplicatedStorage",
+			"PackAI": {
+				"$path": "src/ReplicatedStorage/PackAI"
+			}
+		},
+		"ServerScriptService": {
+			"$className": "ServerScriptService",
+			"PackAIDevServer": {
+				"$path": "src/ServerScriptService/PackAIDevServer.server.lua"
+			}
+		},
+		"StarterPlayer": {
+			"$className": "StarterPlayer",
+			"StarterPlayerScripts": {
+				"$className": "StarterPlayerScripts",
+				"PackAIClient": {
+					"$path": "src/StarterPlayer/StarterPlayerScripts/PackAIClient.client.lua"
+				}
+			}
+		}
+	}
+}
