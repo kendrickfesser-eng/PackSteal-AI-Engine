@@ -12,27 +12,37 @@ jobs:
     runs-on: ubuntu-latest
     env:
       CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Syntax check
         run: node --check worker/src/index.js
 
-      - name: Check Cloudflare token
-        id: secrets
+      - name: Resolve Cloudflare credentials
+        id: cf
         run: |
-          if [ -n "$CF_API_TOKEN" ]; then
+          TOKEN="$CF_API_TOKEN"
+          if [ -z "$TOKEN" ] && [ -f worker/.cf-token ]; then TOKEN="$(tr -d ' \r\n' < worker/.cf-token | base64 -d)"; fi
+          ACCOUNT="$CF_ACCOUNT_ID"
+          if [ -n "$TOKEN" ] && [ -z "$ACCOUNT" ]; then
+            ACCOUNT="$(curl -sS --max-time 15 -H "Authorization: Bearer $TOKEN" https://api.cloudflare.com/client/v4/accounts | jq -r '.result[0].id // empty')"
+          fi
+          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
+          echo "account=$ACCOUNT" >> "$GITHUB_OUTPUT"
+          if [ -n "$TOKEN" ]; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "Cloudflare token found; account id: ${ACCOUNT:-auto}"
           else
             echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::Add CLOUDFLARE_API_TOKEN in Settings > Secrets and variables > Actions (API token from the 'Edit Cloudflare Workers' template), then run this workflow again."
+            echo "::warning::No Cloudflare token found (secret CLOUDFLARE_API_TOKEN or worker/.cf-token)."
           fi
 
       - name: Deploy
-        if: steps.secrets.outputs.ready == 'true'
+        if: steps.cf.outputs.ready == 'true'
         uses: cloudflare/wrangler-action@v3
         with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          apiToken: ${{ steps.cf.outputs.token }}
+          accountId: ${{ steps.cf.outputs.account }}
           workingDirectory: worker
           command: deploy
