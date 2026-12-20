@@ -16,10 +16,10 @@
 // request needs ?k=<key>, "x-agent-key: <key>" or "Authorization: Bearer <key>".
 //
 // Direct model chat (the in-game model picker): POST /game/llm streams a reply
-// from Claude through the Anthropic SDK. Needs the Worker secret
-// ANTHROPIC_API_KEY; without it, Agent mode (the FreeMilk chat) still works.
-
-import Anthropic from "@anthropic-ai/sdk";
+// from WaveSpeedAI's OpenAI-compatible LLM API (https://llm.wavespeed.ai/v1),
+// using the WAVESPEED_API_KEY var/secret. The model list comes live from
+// GET https://llm.wavespeed.ai/v1/models (no key needed) and is cached for 10
+// minutes. Without the key, Agent mode (the FreeMilk chat) still works.
 
 const DEFAULT_WAIT_MS = 20000;
 const MAX_WAIT_MS = 25000;
@@ -29,23 +29,19 @@ const MAX_TASKS = 60;
 const ONLINE_WINDOW_MS = 8000;
 
 // Models the in-game console can pick from. "agent" is the FreeMilk chat (this
-// relay); the rest are called directly from here through the Anthropic API.
-const MODELS = [
-  { id: "agent", label: "Agent", note: "FreeMilk chat (this one)" },
-  { id: "claude-opus-5-5", label: "Opus 5.5", note: "Default, most capable" },
-  { id: "claude-sonnet-5-5", label: "Sonnet 5.5", note: "Fast and strong" },
-  { id: "claude-haiku-5-5", label: "Haiku 5.5", note: "Fastest" },
-  { id: "claude-fable-5-2", label: "Fable 5.2", note: "Top tier" },
-  { id: "claude-opus-5", label: "Opus 5", note: "Previous Opus" },
-  { id: "claude-sonnet-5", label: "Sonnet 5", note: "Previous Sonnet" },
-];
+// relay); everything else is a WaveSpeedAI LLM model (provider-prefixed id).
+const AGENT_MODEL = { id: "agent", label: "Agent", note: "FreeMilk chat (this one)" };
+const WAVESPEED_LLM = "https://llm.wavespeed.ai/v1/chat/completions";
+const WAVESPEED_MODELS = "https://llm.wavespeed.ai/v1/models";
+const MODELS_TTL_MS = 10 * 60 * 1000;
 
 const LLM_SYSTEM =
-  "You are the in-game chat assistant inside the player's Roblox game, reached through the delta-agent console in Delta. The console is a small window on a phone, so keep answers short and practical. If you mention running something, say what you expect.";
+  "You are the in-game chat assistant inside the player's Roblox game, reached through the delta-agent console in Delta. The console is a small window on a phone: keep answers short and practical, plain text only. If you mention running something, say what you expect.";
 
 const LLM_MAX_MESSAGES = 24;
 const LLM_MAX_CHARS = 16000;
 const LLM_MAX_REPLY_CHARS = 20000;
+const LLM_MAX_TOKENS = 4096;
 
 function trimHistory(history) {
   const trimmed = history.slice();
@@ -53,6 +49,111 @@ function trimHistory(history) {
   while (trimmed.length > 2 && JSON.stringify(trimmed).length > LLM_MAX_CHARS) trimmed.shift();
   while (trimmed.length > 0 && trimmed[0].role !== "user") trimmed.shift();
   return trimmed;
+}
+
+function fmtPrice(perMillion) {
+  if (!(perMillion > 0)) return "";
+  if (perMillion >= 10) return "$" + Math.round(perMillion);
+  if (perMillion >= 1) return "$" + perMillion.toFixed(1).replace(/\.0$/, "");
+  return "$" + perMillion.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
+}
+
+function describeWaveModel(model) {
+  const id = String((model && model.id) || "");
+  const slash = id.indexOf("/");
+  const provider = slash === -1 ? "" : id.slice(0, slash);
+  const bits = [];
+  if (provider) bits.push(provider);
+  const context = num(model && model.max_context_tokens, 0);
+  if (context >= 1000000) bits.push(Math.round(context / 100000) / 10 + "M ctx");
+  else if (context >= 1000) bits.push(Math.round(context / 1000) + "K ctx");
+  const input = num(model && model.pricing && model.pricing.input_price, 0) * 1000000;
+  const output = num(model && model.pricing && model.pricing.output_price, 0) * 1000000;
+  const inputText = fmtPrice(input);
+  const outputText = fmtPrice(output);
+  if (inputText) bits.push(inputText + "/M in");
+  if (outputText) bits.push(outputText + "/M out");
+  return bits.join(" · ");
+}
+
+function waveModelEntry(model) {
+  const id = String((model && model.id) || "");
+  const slash = id.indexOf("/");
+  const label = slash === -1 ? id : id.slice(slash + 1);
+  return { id, label, note: describeWaveModel(model) };
+}
+
+// Reads the WaveSpeedAI SSE stream: "data: {...}" lines, ignoring ": ..." keepalive
+// comments. After HTTP 200 the service reports failures in the body (chunk.error,
+// or a choice with error / finish_reason "error"), so those are checked too.
+async function waveStream(apiKey, modelId, messages, onDelta) {
+  const response = await fetch(WAVESPEED_LLM, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer " + apiKey,
+    },
+    body: JSON.stringify({
+      model: modelId,
+      messages,
+      stream: true,
+      max_tokens: LLM_MAX_TOKENS,
+    }),
+  });
+  if (!response.ok) {
+    const detail = await response.text().catch(() => "");
+    throw new Error("WaveSpeedAI HTTP " + response.status + (detail ? ": " + detail.slice(0, 200) : ""));
+  }
+  if (!response.body) throw new Error("WaveSpeedAI sent no body");
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let text = "";
+  let failure = null;
+
+  const handleLine = (line) => {
+    if (!line || line.startsWith(":")) return;
+    if (!line.startsWith("data:")) return;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === "[DONE]") return;
+    let chunk;
+    try {
+      chunk = JSON.parse(payload);
+    } catch (_) {
+      return;
+    }
+    if (chunk && chunk.error) {
+      failure = String(chunk.error.message || JSON.stringify(chunk.error)).slice(0, 300);
+      return;
+    }
+    const choices = Array.isArray(chunk && chunk.choices) ? chunk.choices : [];
+    for (const choice of choices) {
+      if (!choice) continue;
+      if (choice.error) failure = String(choice.error.message || choice.error).slice(0, 300);
+      if (choice.finish_reason === "error" && !failure) failure = "generation failed";
+      const delta = choice.delta && choice.delta.content;
+      if (typeof delta === "string" && delta) {
+        text += delta;
+        onDelta(delta);
+      }
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let index;
+    while ((index = buffer.indexOf("\n")) !== -1) {
+      const line = buffer.slice(0, index).replace(/\r$/, "");
+      buffer = buffer.slice(index + 1);
+      handleLine(line);
+    }
+  }
+  if (buffer.trim()) handleLine(buffer.trim());
+  if (failure) throw new Error(failure);
+  return text;
 }
 
 const CORS = {
@@ -168,6 +269,8 @@ export class Room {
         outbox: Array.isArray(data.outbox) ? data.outbox : [],
         tasks: data.tasks && typeof data.tasks === "object" ? data.tasks : {},
         chats: data.chats && typeof data.chats === "object" ? data.chats : {},
+        models: Array.isArray(data.models) ? data.models : [],
+        modelsAt: num(data.modelsAt, 0),
         lastPoll: num(data.lastPoll, 0),
       };
     });
@@ -241,29 +344,62 @@ export class Room {
     return json({ ok: true, seq: entry.seq });
   }
 
-  gameConfig() {
+  async gameConfig() {
     return json({
-      models: MODELS,
-      llm: Boolean(this.env.ANTHROPIC_API_KEY),
+      models: [AGENT_MODEL, ...(await this.waveModels())],
+      llm: Boolean(this.env.WAVESPEED_API_KEY),
       seq: this.data.seq,
     });
+  }
+
+  // The WaveSpeedAI model catalog (no key needed to list; with the key it lists
+  // what the key can use). Cached in the room for MODELS_TTL_MS.
+  async waveModels() {
+    const now = Date.now();
+    const cached = Array.isArray(this.data.models) ? this.data.models : [];
+    if (cached.length > 0 && now - num(this.data.modelsAt, 0) < MODELS_TTL_MS) return cached;
+    try {
+      const headers = {};
+      const key = String(this.env.WAVESPEED_API_KEY || "");
+      if (key) headers.Authorization = "Bearer " + key;
+      const response = await fetch(WAVESPEED_MODELS, { headers });
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      const payload = await response.json();
+      const list = Array.isArray(payload && payload.data) ? payload.data : [];
+      const models = list
+        .filter((m) => m && typeof m.id === "string" && m.id)
+        .map(waveModelEntry)
+        .sort((a, b) => a.id.localeCompare(b.id));
+      if (models.length > 0) {
+        this.data.models = models;
+        this.data.modelsAt = now;
+        this.persist();
+        return models;
+      }
+    } catch (_) {
+      // keep the last cached list
+    }
+    return cached;
   }
 
   async llmChat(request) {
     const body = await readJson(request);
     const text = String((body && body.text) || "").trim().slice(0, 8000);
-    const modelId = String((body && body.model) || "claude-opus-5-5");
-    const model = MODELS.find((entry) => entry.id === modelId);
+    const modelId = String((body && body.model) || "anthropic/claude-opus-5.5");
     if (!text) return json({ ok: false, error: "empty_text" }, 400);
-    if (!model || model.id === "agent") return json({ ok: false, error: "bad_model" }, 400);
+    if (!modelId || modelId === "agent") return json({ ok: false, error: "bad_model" }, 400);
+    const modelsNow = await this.waveModels();
+    const model =
+      modelsNow.find((entry) => entry.id === modelId) ||
+      { id: modelId, label: modelId.split("/").pop() || modelId, note: "" };
 
     this.data.lastPoll = Date.now();
     const replyId = "r" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-    const apiKey = String(this.env.ANTHROPIC_API_KEY || "");
+    const apiKey = String(this.env.WAVESPEED_API_KEY || "");
     if (!apiKey) {
       this.pushOutbox({
         type: "chat",
-        text: "(the worker has no ANTHROPIC_API_KEY yet - add it as a Worker secret, then send again. Agent mode still works.)",
+        text: "(the worker has no WAVESPEED_API_KEY yet - add it as a Worker secret, then send again. Agent mode still works.)",
       });
       this.persist();
       return json({ ok: true, replyId, llm: false });
@@ -281,51 +417,21 @@ export class Room {
     let note = "";
     let failed = null;
     try {
-      const client = new Anthropic({ apiKey });
-      const stream = client.beta.messages.stream({
-        model: modelId,
-        max_tokens: 64000,
-        thinking: { type: "adaptive" },
-        system: LLM_SYSTEM,
-        messages: history,
-        betas: ["server-side-fallback-2026-07-01"],
-        fallbacks: "default",
-      });
-
+      const messages = [{ role: "system", content: LLM_SYSTEM }].concat(history);
       let lastPush = 0;
-      for await (const event of stream) {
-        if (event.type === "content_block_delta" && event.delta.type === "text_delta") {
-          streamed += event.delta.text;
-          const now = Date.now();
-          if (now - lastPush >= 450) {
-            lastPush = now;
-            const chunk = streamed.slice(pushed);
-            pushed = streamed.length;
-            if (chunk) {
-              this.pushOutbox({ type: "chat_delta", id: replyId, text: chunk });
-              this.persist();
-            }
+      await waveStream(apiKey, modelId, messages, (delta) => {
+        streamed += delta;
+        const now = Date.now();
+        if (now - lastPush >= 450) {
+          lastPush = now;
+          const chunk = streamed.slice(pushed);
+          pushed = streamed.length;
+          if (chunk) {
+            this.pushOutbox({ type: "chat_delta", id: replyId, text: chunk });
+            this.persist();
           }
         }
-      }
-
-      let final = null;
-      try {
-        final = await stream.finalMessage();
-      } catch (_) {
-        final = null;
-      }
-      if (final) {
-        const finalText = (Array.isArray(final.content) ? final.content : [])
-          .filter((block) => block && block.type === "text")
-          .map((block) => block.text || "")
-          .join("");
-        if (finalText && finalText !== streamed) streamed = finalText;
-        if (final.stop_reason === "refusal") {
-          const category = final.stop_details && final.stop_details.category;
-          note = "declined for safety" + (category ? " (" + category + ")" : "");
-        }
-      }
+      });
     } catch (error) {
       failed = error;
     }
@@ -336,10 +442,7 @@ export class Room {
     }
 
     if (failed) {
-      const message =
-        failed instanceof Anthropic.APIError
-          ? "API error " + failed.status + ": " + failed.message
-          : String((failed && failed.message) || failed);
+      const message = String((failed && failed.message) || failed);
       if (!streamed) {
         this.pushOutbox({ type: "chat_delta", id: replyId, text: "(error: " + message.slice(0, 300) + ")" });
       }

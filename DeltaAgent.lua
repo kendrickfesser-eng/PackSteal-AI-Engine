@@ -7,9 +7,10 @@
 
     It works like a chat:
       - "Agent" (default): messages go to the FreeMilk chat through the worker.
-      - Any other model in the picker (Opus 5.5, Sonnet 5.5, ...): the worker
-        asks that Claude model directly (needs the worker secret
-        ANTHROPIC_API_KEY); replies stream into the bubble as they arrive.
+      - Any other model in the picker (Claude, GPT, Gemini, DeepSeek, Qwen...,
+        listed live from WaveSpeedAI): the worker asks that model through
+        WaveSpeedAI (needs the worker var/secret WAVESPEED_API_KEY); replies
+        stream into the bubble as they arrive.
       - Tap the model button in the title to switch models, or type a command:
           /model    open the model picker
           /new      start a new chat (clears history)
@@ -34,12 +35,13 @@ local UserInputService = game:GetService("UserInputService")
 
 local FALLBACK_MODELS = {
 	{ id = "agent", label = "Agent", note = "FreeMilk chat (this one)" },
-	{ id = "claude-opus-5-5", label = "Opus 5.5", note = "Default, most capable" },
-	{ id = "claude-sonnet-5-5", label = "Sonnet 5.5", note = "Fast and strong" },
-	{ id = "claude-haiku-5-5", label = "Haiku 5.5", note = "Fastest" },
-	{ id = "claude-fable-5-2", label = "Fable 5.2", note = "Top tier" },
-	{ id = "claude-opus-5", label = "Opus 5", note = "Previous Opus" },
-	{ id = "claude-sonnet-5", label = "Sonnet 5", note = "Previous Sonnet" },
+	{ id = "anthropic/claude-opus-5.5", label = "claude-opus-5.5", note = "anthropic · 1M ctx · $4/M in · $20/M out" },
+	{ id = "anthropic/claude-sonnet-5.5", label = "claude-sonnet-5.5", note = "anthropic · 1M ctx · $2/M in · $10/M out" },
+	{ id = "anthropic/claude-haiku-5.5", label = "claude-haiku-5.5", note = "anthropic · 1M ctx · $0.10/M in · $0.50/M out" },
+	{ id = "openai/gpt-5.6-sol", label = "gpt-5.6-sol", note = "openai · 1.1M ctx · $5/M in · $30/M out" },
+	{ id = "google/gemini-3.1-pro-preview", label = "gemini-3.1-pro-preview", note = "google · 1M ctx · $2/M in · $12/M out" },
+	{ id = "deepseek/deepseek-v4-flash", label = "deepseek-v4-flash", note = "deepseek · 1M ctx · $0.14/M in · $0.28/M out" },
+	{ id = "qwen/qwen3.7-max", label = "qwen3.7-max", note = "qwen · 1M ctx · $1.5/M in · $4.4/M out" },
 }
 
 local models = FALLBACK_MODELS
@@ -473,7 +475,7 @@ make("UICorner", { CornerRadius = UDim.new(0, 12) }, titleBar)
 local titleLabel = make("TextLabel", {
 	BackgroundTransparency = 1,
 	Position = UDim2.new(0, 10, 0, 0),
-	Size = UDim2.new(1, -152, 1, 0),
+	Size = UDim2.new(1, -162, 1, 0),
 	Font = Enum.Font.GothamBold,
 	TextSize = 13,
 	TextColor3 = Color3.fromRGB(232, 234, 242),
@@ -482,12 +484,12 @@ local titleLabel = make("TextLabel", {
 }, titleBar)
 
 local modelBtn = make("TextButton", {
-	Size = UDim2.new(0, 108, 0, 24),
-	Position = UDim2.new(1, -144, 0, 4),
+	Size = UDim2.new(0, 118, 0, 24),
+	Position = UDim2.new(1, -154, 0, 4),
 	BackgroundColor3 = Color3.fromRGB(48, 52, 68),
 	BorderSizePixel = 0,
 	Font = Enum.Font.GothamBold,
-	TextSize = 13,
+	TextSize = 12,
 	TextColor3 = Color3.fromRGB(232, 234, 242),
 	Text = "Agent  ▼",
 }, titleBar)
@@ -528,29 +530,54 @@ make("UIPadding", {
 	PaddingBottom = UDim.new(0, 5),
 }, log)
 
-local picker = make("ScrollingFrame", {
+local picker = make("Frame", {
 	Size = UDim2.new(1, -12, 1, -88),
 	Position = UDim2.new(0, 6, 0, 36),
 	BackgroundColor3 = Color3.fromRGB(20, 22, 30),
+	BorderSizePixel = 0,
+	Visible = false,
+	ZIndex = 5,
+	ClipsDescendants = true,
+}, panel)
+make("UICorner", { CornerRadius = UDim.new(0, 8) }, picker)
+
+local pickerFilter = make("TextBox", {
+	Size = UDim2.new(1, -12, 0, 30),
+	Position = UDim2.new(0, 6, 0, 6),
+	BackgroundColor3 = Color3.fromRGB(30, 33, 44),
+	BorderSizePixel = 0,
+	ClearTextOnFocus = false,
+	Font = Enum.Font.Gotham,
+	PlaceholderColor3 = Color3.fromRGB(110, 116, 134),
+	PlaceholderText = "Filter models...",
+	Text = "",
+	TextColor3 = Color3.fromRGB(232, 234, 242),
+	TextSize = 14,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, picker)
+make("UICorner", { CornerRadius = UDim.new(0, 8) }, pickerFilter)
+make("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, pickerFilter)
+
+local pickerList = make("ScrollingFrame", {
+	Size = UDim2.new(1, -12, 1, -48),
+	Position = UDim2.new(0, 6, 0, 42),
+	BackgroundTransparency = 1,
 	BorderSizePixel = 0,
 	ScrollBarThickness = 4,
 	CanvasSize = UDim2.new(0, 0, 0, 0),
 	AutomaticCanvasSize = Enum.AutomaticSize.Y,
 	ScrollingDirection = Enum.ScrollingDirection.Y,
-	Visible = false,
-	ZIndex = 5,
-}, panel)
-make("UICorner", { CornerRadius = UDim.new(0, 8) }, picker)
+}, picker)
 local pickerLayout = make("UIListLayout", {
 	Padding = UDim.new(0, 4),
 	SortOrder = Enum.SortOrder.LayoutOrder,
-}, picker)
+}, pickerList)
 make("UIPadding", {
-	PaddingLeft = UDim.new(0, 6),
-	PaddingRight = UDim.new(0, 6),
-	PaddingTop = UDim.new(0, 6),
-	PaddingBottom = UDim.new(0, 6),
-}, picker)
+	PaddingLeft = UDim.new(0, 2),
+	PaddingRight = UDim.new(0, 2),
+	PaddingTop = UDim.new(0, 2),
+	PaddingBottom = UDim.new(0, 2),
+}, pickerList)
 
 local inputBox = make("TextBox", {
 	Size = UDim2.new(1, -86, 0, 34),
@@ -752,7 +779,9 @@ end
 
 local function refreshModelButton()
 	local info = currentInfo()
-	pcall(function() modelBtn.Text = info.label .. "  ▼" end)
+	local label = tostring(info.label or "Agent")
+	if #label > 16 then label = label:sub(1, 15) .. "…" end
+	pcall(function() modelBtn.Text = label .. "  ▼" end)
 end
 
 local setModel, openPicker, closePicker, startNewChat
@@ -769,12 +798,24 @@ function setModel(id)
 	closePicker()
 	addSystemLine("Model: " .. info.label .. (info.note ~= "" and (" - " .. info.note) or ""))
 	if info.id ~= "agent" and not llmReady then
-		addSystemLine("needs ANTHROPIC_API_KEY on the worker secret; replies will say so until it is added")
+		addSystemLine("needs WAVESPEED_API_KEY on the worker secret; replies will say so until it is added")
 	end
 end
 
+local pickerButtons = {}
+
+local function refreshPickerFilter()
+	local needle = trim(pickerFilter.Text):lower()
+	for _, entry in ipairs(pickerButtons) do
+		local match = needle == "" or entry.text:lower():find(needle, 1, true) ~= nil
+		pcall(function() entry.button.Visible = match end)
+	end
+	pcall(function() pickerList.CanvasPosition = Vector2.new(0, 0) end)
+end
+
 local function rebuildPicker()
-	for _, child in ipairs(picker:GetChildren()) do
+	pickerButtons = {}
+	for _, child in ipairs(pickerList:GetChildren()) do
 		if child ~= pickerLayout then pcall(function() child:Destroy() end) end
 	end
 	local order = 0
@@ -782,21 +823,23 @@ local function rebuildPicker()
 		order = order + 1
 		local info = m
 		local isCurrent = m.id == currentModel
+		local text = "  " .. tostring(m.label) .. "   -   " .. tostring(m.note or "") .. (isCurrent and "  ✓" or "")
 		local btn = make("TextButton", {
 			BackgroundColor3 = isCurrent and Color3.fromRGB(60, 84, 190) or Color3.fromRGB(30, 33, 44),
 			BorderSizePixel = 0,
 			Font = Enum.Font.Gotham,
 			LayoutOrder = order,
 			Size = UDim2.new(1, 0, 0, 34),
-			Text = "  " .. tostring(m.label) .. "   -   " .. tostring(m.note or "") .. (isCurrent and "  ✓" or ""),
+			Text = text,
 			TextColor3 = Color3.fromRGB(230, 233, 240),
 			TextSize = 14,
 			TextXAlignment = Enum.TextXAlignment.Left,
-		}, picker)
+		}, pickerList)
 		make("UICorner", { CornerRadius = UDim.new(0, 8) }, btn)
 		pcall(function()
 			btn.MouseButton1Click:Connect(function() setModel(info.id) end)
 		end)
+		pickerButtons[#pickerButtons + 1] = { button = btn, text = tostring(m.id) .. " " .. text }
 	end
 	order = order + 1
 	local newBtn = make("TextButton", {
@@ -809,14 +852,17 @@ local function rebuildPicker()
 		TextColor3 = Color3.fromRGB(160, 220, 255),
 		TextSize = 14,
 		TextXAlignment = Enum.TextXAlignment.Left,
-	}, picker)
+	}, pickerList)
 	make("UICorner", { CornerRadius = UDim.new(0, 8) }, newBtn)
 	pcall(function()
 		newBtn.MouseButton1Click:Connect(function() startNewChat() end)
 	end)
+	pickerButtons[#pickerButtons + 1] = { button = newBtn, text = "new chat" }
+	refreshPickerFilter()
 end
 
 function openPicker()
+	pcall(function() pickerFilter.Text = "" end)
 	rebuildPicker()
 	pcall(function() picker.Visible = true end)
 end
@@ -927,6 +973,9 @@ pcall(function()
 	modelBtn.MouseButton1Click:Connect(function()
 		if picker.Visible then closePicker() else openPicker() end
 	end)
+	pcall(function()
+		pickerFilter:GetPropertyChangedSignal("Text"):Connect(refreshPickerFilter)
+	end)
 	UserInputService.InputBegan:Connect(function(inputObject, processed)
 		if processed then return end
 		if inputObject.KeyCode == Enum.KeyCode.RightControl or inputObject.KeyCode == Enum.KeyCode.RightShift then
@@ -977,7 +1026,7 @@ task.spawn(function()
 			end
 			refreshModelButton()
 			if not llmReady then
-				addSystemLine("direct models need ANTHROPIC_API_KEY on the worker (Agent mode still works)")
+				addSystemLine("direct models need WAVESPEED_API_KEY on the worker (Agent mode still works)")
 			end
 		end
 	end

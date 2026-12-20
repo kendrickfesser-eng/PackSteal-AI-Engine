@@ -1,7 +1,0 @@
-{
-  "name": "packsteal-ai-engine",
-  "private": true,
-  "dependencies": {
-    "@anthropic-ai/sdk": "latest"
-  }
-}

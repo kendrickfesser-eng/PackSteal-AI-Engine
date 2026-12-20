@@ -27,14 +27,21 @@ Workers & Pages -> account menu -> Account ID) and run the workflow again.
 
 ## Model picker (direct models)
 
-The in-game console's title button (**Agent ▼**) and `/model` open a model picker:
+The in-game console's title button (**Agent ▼**) and `/model` open the model
+picker (it has a filter box). The list is the WaveSpeedAI LLM catalog, fetched
+live from `GET https://llm.wavespeed.ai/v1/models` and cached in the room for
+10 minutes:
 
 - **Agent** - the FreeMilk chat (this relay, the MCP tools above).
-- **Opus 5.5 / Sonnet 5.5 / Haiku 5.5 / Fable 5.2 / Opus 5 / Sonnet 5** - the worker
-  asks Claude directly and streams the reply into the console. Needs the Worker
-  secret `ANTHROPIC_API_KEY` (Settings -> Variables and Secrets -> Add -> type
-  Secret, name `ANTHROPIC_API_KEY`). Without it Agent mode still works and the
-  direct models say so.
+- **Every WaveSpeedAI LLM model** (Claude, GPT, Gemini, DeepSeek, Qwen, ...;
+  provider-prefixed ids like `anthropic/claude-opus-5.5`) - the worker asks
+  that model through WaveSpeedAI's OpenAI-compatible Chat Completions API
+  (`https://llm.wavespeed.ai/v1/chat/completions`, streamed) and streams the
+  reply into the console bubble. Needs `WAVESPEED_API_KEY`.
+
+The key sits in both `wrangler.toml` files under `[vars]`, so it is public in
+this repo; to keep it private, add a Secret named `WAVESPEED_API_KEY` and
+remove the `[vars]` entry.
 
 Commands typed in the console: `/model` (picker), `/new` (new chat), `/scan`,
 `/look`, `/remotes` (list RemoteEvents / RemoteFunctions), `/test <lua>` (run code
@@ -54,12 +61,12 @@ in the game).
 ## Routes
 
 - `POST /mcp` — MCP JSON-RPC (Streamable HTTP, JSON responses)
-- `GET /game/config` — model list + whether `ANTHROPIC_API_KEY` is set
+- `GET /game/config` — model list (Agent + WaveSpeedAI catalog) and whether `WAVESPEED_API_KEY` is set
 - `GET /game/poll?since=N` — console poll; returns `{seq, items[]}` (`chat`,
   `chat_start`, `chat_delta`, `chat_end`, `task`)
 - `POST /game/say` — `{"text":"..."}` from the console to the FreeMilk chat
-- `POST /game/llm` — `{"model":"claude-opus-5-5","text":"..."}`; streams a reply
-  from that Claude model into the console
+- `POST /game/llm` — `{"model":"anthropic/claude-opus-5.5","text":"..."}`; streams a reply
+  from that WaveSpeedAI model into the console
 - `POST /game/llm/reset` — `{"model":"..."}`; clears that model's chat history
 - `POST /game/result` — `{"id","ok","output"}` from the console
 - `GET /status` — online flag + queue summary

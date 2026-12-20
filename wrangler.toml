@@ -3,8 +3,10 @@
 name = "packsteal-ai-engine"
 main = "worker/src/index.js"
 compatibility_date = "2025-10-01"
-compatibility_flags = ["nodejs_compat"]
 workers_dev = true
+
+[vars]
+WAVESPEED_API_KEY = "wsk_live_qtXCufeiHLfn4Q0RQ24wvcAZAmsC3BU3qBTphLG8h74"
 
 [[durable_objects.bindings]]
 name = "ROOM"
