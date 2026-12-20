@@ -1,0 +1,529 @@
+// delta-agent — relay + remote MCP server for FreeMilk
+//
+// One Durable Object ("Room") keeps the shared message log:
+//   - DeltaAgent.lua (in-game console, running in Delta) polls /game/poll
+//   - FreeMilk (remote MCP client) calls /mcp and gets tools:
+//       delta_chat, delta_read, delta_status, game_scan, game_look, game_test
+//
+// Routes
+//   POST /mcp                 MCP JSON-RPC (Streamable HTTP)
+//   GET  /game/poll?since=N   console poll -> { seq, items[] }   (chat + tasks)
+//   POST /game/say            console text: {"text":"..."}
+//   POST /game/result         task result: {"id","ok","output"}
+//   GET  /status              online flag + queue summary
+//
+// Optional shared secret: Worker var/secret AGENT_KEY. When set, every
+// request needs ?k=<key>, "x-agent-key: <key>" or "Authorization: Bearer <key>".
+
+const DEFAULT_WAIT_MS = 20000;
+const MAX_WAIT_MS = 25000;
+const MAX_EVENTS = 200;
+const MAX_OUTBOX = 100;
+const MAX_TASKS = 60;
+const ONLINE_WINDOW_MS = 8000;
+
+const CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+};
+
+function json(value, status = 200) {
+  return new Response(JSON.stringify(value), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8", ...CORS },
+  });
+}
+
+function num(value, fallback) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function clamp(value, min, max, fallback) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(Math.max(parsed, min), max);
+}
+
+async function sleep(ms) {
+  if (typeof scheduler !== "undefined" && scheduler && typeof scheduler.wait === "function") {
+    try {
+      await scheduler.wait(ms);
+      return;
+    } catch (_) {
+      // fall through to setTimeout
+    }
+  }
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function readJson(request) {
+  try {
+    const body = await request.json();
+    return body && typeof body === "object" ? body : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function authorized(request, env) {
+  const key = String(env.AGENT_KEY || "");
+  if (!key) return true;
+  const url = new URL(request.url);
+  if (url.searchParams.get("k") === key) return true;
+  if (request.headers.get("x-agent-key") === key) return true;
+  if (request.headers.get("authorization") === "Bearer " + key) return true;
+  return false;
+}
+
+function roomStub(env) {
+  return env.ROOM.get(env.ROOM.idFromName("main"));
+}
+
+// ---------------------------------------------------------------------------
+// Worker entry
+// ---------------------------------------------------------------------------
+
+export default {
+  async fetch(request, env) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS });
+    }
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, "") || "/";
+
+    if (path === "/") {
+      return json({ ok: true, service: "delta-agent", mcp: "/mcp" });
+    }
+
+    if (!authorized(request, env)) {
+      return json({ error: "unauthorized" }, 401);
+    }
+
+    if (path === "/mcp") return handleMcp(request, env);
+
+    if (
+      path === "/status" ||
+      path === "/enqueue" ||
+      path === "/events" ||
+      path === "/task" ||
+      path.startsWith("/game/")
+    ) {
+      return roomStub(env).fetch(request);
+    }
+
+    return json({ error: "not_found" }, 404);
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Durable Object: the shared room
+// ---------------------------------------------------------------------------
+
+export class Room {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env;
+    this.data = { seq: 0, events: [], outbox: [], tasks: {}, lastPoll: 0 };
+    this.ready = this.state.blockConcurrencyWhile(async () => {
+      const stored = await this.state.storage.get("data");
+      const data = stored && typeof stored === "object" ? stored : {};
+      this.data = {
+        seq: num(data.seq, 0),
+        events: Array.isArray(data.events) ? data.events : [],
+        outbox: Array.isArray(data.outbox) ? data.outbox : [],
+        tasks: data.tasks && typeof data.tasks === "object" ? data.tasks : {},
+        lastPoll: num(data.lastPoll, 0),
+      };
+    });
+  }
+
+  persist() {
+    this.state.storage.put("data", this.data).catch(() => {});
+  }
+
+  nextSeq() {
+    this.data.seq += 1;
+    return this.data.seq;
+  }
+
+  pushEvent(event) {
+    const entry = { seq: this.nextSeq(), at: Date.now(), ...event };
+    this.data.events.push(entry);
+    if (this.data.events.length > MAX_EVENTS) {
+      this.data.events.splice(0, this.data.events.length - MAX_EVENTS);
+    }
+    return entry;
+  }
+
+  pushOutbox(item) {
+    const entry = { seq: this.nextSeq(), at: Date.now(), item };
+    this.data.outbox.push(entry);
+    if (this.data.outbox.length > MAX_OUTBOX) {
+      this.data.outbox.splice(0, this.data.outbox.length - MAX_OUTBOX);
+    }
+    return entry;
+  }
+
+  async fetch(request) {
+    await this.ready;
+    const url = new URL(request.url);
+    const path = url.pathname;
+    try {
+      if (path === "/game/poll") return this.gamePoll(url);
+      if (path === "/game/say") return this.gameSay(request);
+      if (path === "/game/result") return this.gameResult(request);
+      if (path === "/enqueue") return this.enqueue(request);
+      if (path === "/events") return this.events(url);
+      if (path === "/task") return this.task(request);
+      if (path === "/status") return this.status();
+      return json({ error: "not_found" }, 404);
+    } catch (error) {
+      return json({ error: String((error && error.message) || error) }, 500);
+    }
+  }
+
+  async gamePoll(url) {
+    const since = num(url.searchParams.get("since"), 0);
+    this.data.lastPoll = Date.now();
+    this.persist();
+    const items = this.data.outbox
+      .filter((entry) => entry.seq > since)
+      .map((entry) => ({ seq: entry.seq, ...entry.item }));
+    return json({ seq: this.data.seq, items });
+  }
+
+  async gameSay(request) {
+    const body = await readJson(request);
+    const text = String((body && body.text) || "").trim().slice(0, 4000);
+    if (!text) return json({ ok: false, error: "empty_text" }, 400);
+    this.data.lastPoll = Date.now();
+    const entry = this.pushEvent({ kind: "user", text });
+    this.persist();
+    return json({ ok: true, seq: entry.seq });
+  }
+
+  async gameResult(request) {
+    const body = await readJson(request);
+    const id = String((body && body.id) || "");
+    const ok = Boolean(body && body.ok);
+    const output = String((body && body.output) || "").slice(0, 20000);
+    const task = this.data.tasks[id];
+    if (task) {
+      task.done = true;
+      task.ok = ok;
+      task.output = output;
+      task.doneAt = Date.now();
+    }
+    this.data.lastPoll = Date.now();
+    const entry = this.pushEvent({
+      kind: "result",
+      taskId: id,
+      name: task ? task.kind : "task",
+      ok,
+      text: output,
+    });
+    this.persist();
+    return json({ ok: true, seq: entry.seq });
+  }
+
+  async enqueue(request) {
+    const body = await readJson(request);
+    const item = body && body.item;
+    if (!item || typeof item !== "object") return json({ ok: false, error: "bad_item" }, 400);
+    const entry = this.pushOutbox(item);
+    this.persist();
+    return json({ ok: true, seq: entry.seq });
+  }
+
+  async events(url) {
+    const since = num(url.searchParams.get("since"), 0);
+    const wait = clamp(
+      num(url.searchParams.get("wait"), DEFAULT_WAIT_MS),
+      0,
+      MAX_WAIT_MS,
+      DEFAULT_WAIT_MS
+    );
+    const deadline = Date.now() + wait;
+    while (true) {
+      const events = this.data.events.filter(
+        (event) => event.seq > since && (event.kind === "user" || event.kind === "result")
+      );
+      if (events.length > 0) return json({ seq: this.data.seq, events });
+      if (Date.now() >= deadline) return json({ seq: this.data.seq, events: [], timeout: true });
+      await sleep(200);
+    }
+  }
+
+  async task(request) {
+    const body = await readJson(request);
+    const kind = String((body && body.kind) || "");
+    if (kind !== "scan" && kind !== "look" && kind !== "test") {
+      return json({ ok: false, error: "bad_kind" }, 400);
+    }
+    const id = "t" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    const task = { id, kind, createdAt: Date.now(), done: false };
+    this.data.tasks[id] = task;
+
+    const ids = Object.keys(this.data.tasks);
+    if (ids.length > MAX_TASKS) {
+      ids.sort((a, b) => (this.data.tasks[a].createdAt || 0) - (this.data.tasks[b].createdAt || 0));
+      for (const old of ids.slice(0, ids.length - MAX_TASKS)) delete this.data.tasks[old];
+    }
+
+    this.pushOutbox({
+      type: "task",
+      id,
+      kind,
+      code: String((body && body.code) || "").slice(0, 20000),
+      what: String((body && body.what) || "all").slice(0, 40),
+    });
+    this.persist();
+
+    const wait = clamp(num(body && body.wait, DEFAULT_WAIT_MS), 0, MAX_WAIT_MS, DEFAULT_WAIT_MS);
+    const deadline = Date.now() + wait;
+    while (!task.done && Date.now() < deadline) await sleep(200);
+
+    if (task.done) return json({ id, done: true, ok: task.ok, output: task.output, kind });
+    return json({ id, done: false, pending: true, kind, timeout: true });
+  }
+
+  async status() {
+    return json({
+      online: Date.now() - this.data.lastPoll < ONLINE_WINDOW_MS,
+      lastPoll: this.data.lastPoll,
+      seq: this.data.seq,
+      outbox: this.data.outbox.length,
+      events: this.data.events.length,
+      waiting: Object.values(this.data.tasks).filter((task) => !task.done).length,
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// MCP (Streamable HTTP, JSON responses)
+// ---------------------------------------------------------------------------
+
+const PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"];
+
+const TOOLS = [
+  {
+    name: "delta_chat",
+    description:
+      "Send a message to the player's in-game Delta Agent console. The player reads it inside Roblox while they are in the game.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        text: { type: "string", description: "Message text shown in the in-game console." },
+      },
+      required: ["text"],
+    },
+  },
+  {
+    name: "delta_read",
+    description:
+      "Read what the player typed in the in-game console, plus any finished game results, since a seq cursor. Long-polls up to wait_s seconds. Returns each event with its seq; pass the highest seq back as since next time.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        since: { type: "number", description: "Last seq already seen (0 or omitted for everything new)." },
+        wait_s: { type: "number", description: "Seconds to wait for something new (default 20, max 25)." },
+      },
+    },
+  },
+  {
+    name: "delta_status",
+    description:
+      "Check whether the in-game console is online (it polled the relay recently), the current seq and how many tasks are waiting for a result.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "game_scan",
+    description:
+      "Ask the game for a snapshot: place id, name and creator, job id, local player, display name, user id, character, health, team, player list, executor and time. Waits up to wait_s seconds for the console to answer.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        wait_s: { type: "number", description: "Seconds to wait for the answer (default 20, max 25)." },
+      },
+    },
+  },
+  {
+    name: "game_look",
+    description:
+      "Ask the game what the player is looking at and what is around them: raycast target, nearest parts with distances, on-screen GUI text, inventory tools, nearby players and camera position.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        what: { type: "string", description: "Optional focus label, e.g. nearby, gui or inventory (default all)." },
+        wait_s: { type: "number", description: "Seconds to wait for the answer (default 20, max 25)." },
+      },
+    },
+  },
+  {
+    name: "game_test",
+    description:
+      "Run a Lua snippet inside the game through the player's executor and return its print output, return value and errors.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        code: { type: "string", description: "Lua code to run in the game." },
+        wait_s: { type: "number", description: "Seconds to wait for the answer (default 20, max 25)." },
+      },
+      required: ["code"],
+    },
+  },
+];
+
+async function handleMcp(request, env) {
+  if (request.method === "GET") {
+    // Optional server -> client SSE stream; POST works without it.
+    return new Response(": delta-agent\n\n", {
+      status: 200,
+      headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store", ...CORS },
+    });
+  }
+  if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+
+  let body;
+  try {
+    body = await request.json();
+  } catch (_) {
+    return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400);
+  }
+
+  const messages = Array.isArray(body) ? body : [body];
+  const responses = [];
+  for (const message of messages) {
+    const response = await handleMessage(message, env);
+    if (response) responses.push(response);
+  }
+  if (responses.length === 0) return new Response(null, { status: 202, headers: CORS });
+  return json(Array.isArray(body) ? responses : responses[0]);
+}
+
+async function handleMessage(message, env) {
+  const { id, method, params } = message || {};
+  const isNotification = id === undefined || id === null;
+
+  if (method === "initialize") {
+    const asked = params && params.protocolVersion;
+    const protocolVersion = PROTOCOL_VERSIONS.includes(asked) ? asked : PROTOCOL_VERSIONS[0];
+    return {
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion,
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: { name: "delta-agent", version: "0.1.0" },
+        instructions:
+          "Relay to the player's in-game Delta console (DeltaAgent.lua in Delta). Call delta_read with a since cursor to pick up text the player typed in the game; answer with delta_chat. game_scan, game_look and game_test ask the game for a snapshot, a look around and a Lua test run.",
+      },
+    };
+  }
+  if (isNotification) return null;
+  if (method === "ping") return { jsonrpc: "2.0", id, result: {} };
+  if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: TOOLS } };
+
+  if (method === "tools/call") {
+    try {
+      const outcome = await callTool(env, params && params.name, (params && params.arguments) || {});
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: outcome.text }],
+          isError: Boolean(outcome.isError),
+        },
+      };
+    } catch (error) {
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: "Tool failed: " + String((error && error.message) || error) }],
+          isError: true,
+        },
+      };
+    }
+  }
+
+  return { jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found: " + String(method) } };
+}
+
+async function callTool(env, name, args) {
+  const room = roomStub(env);
+  const call = async (path, body) => {
+    const response = await room.fetch("https://room" + path, {
+      method: body === undefined ? "GET" : "POST",
+      headers: body === undefined ? {} : { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return response.json();
+  };
+  args = args && typeof args === "object" ? args : {};
+
+  if (name === "delta_chat") {
+    const text = String(args.text || "");
+    if (!text) return { text: "text is required", isError: true };
+    const result = await call("/enqueue", { item: { type: "chat", text } });
+    return { text: "Queued for the in-game console (seq " + result.seq + ")." };
+  }
+
+  if (name === "delta_status") {
+    const status = await call("/status");
+    const age = status.lastPoll ? Math.round((Date.now() - status.lastPoll) / 1000) + "s ago" : "never";
+    return {
+      text:
+        (status.online ? "ONLINE" : "OFFLINE") +
+        " — last console poll " + age +
+        ", seq " + status.seq +
+        ", " + status.waiting + " task(s) waiting.",
+    };
+  }
+
+  if (name === "delta_read") {
+    const since = Number(args.since) || 0;
+    const waitSeconds = clamp(args.wait_s, 0, 25, 20);
+    const result = await call("/events?since=" + since + "&wait=" + Math.round(waitSeconds * 1000));
+    const events = Array.isArray(result.events) ? result.events : [];
+    if (events.length === 0) {
+      return {
+        text:
+          "No new in-game text or results since seq " + since +
+          " (waited " + waitSeconds + "s). Cursor: " + result.seq + ".",
+      };
+    }
+    const lines = events.map((event) =>
+      event.kind === "user"
+        ? "[" + event.seq + "] PLAYER TEXT: " + event.text
+        : "[" + event.seq + "] RESULT " + (event.name || "task") + " " +
+          (event.ok ? "ok" : "FAILED") + ": " + (event.text || "")
+    );
+    return { text: lines.join("\n") + "\nCursor: " + result.seq + "." };
+  }
+
+  if (name === "game_scan" || name === "game_look" || name === "game_test") {
+    const kind = name.slice(5);
+    const body = { kind, wait: Math.round(clamp(args.wait_s, 0, 25, 20) * 1000) };
+    if (kind === "test") body.code = String(args.code || "");
+    if (kind === "look") body.what = String(args.what || "all");
+    if (kind === "test" && !body.code) return { text: "code is required", isError: true };
+
+    const result = await call("/task", body);
+    if (result.done) {
+      return {
+        text: (result.ok ? "OK" : "FAILED") + " (" + kind + " " + result.id + "):\n" + (result.output || "(empty)"),
+        isError: !result.ok,
+      };
+    }
+    return {
+      text:
+        "No answer within the wait; task " + result.id + " is queued. The console is probably not polling " +
+        "(player is out of Roblox or DeltaAgent.lua is stopped). Try " + name + " again, or delta_read to pick up the result.",
+    };
+  }
+
+  return { text: "Unknown tool: " + String(name), isError: true };
+}

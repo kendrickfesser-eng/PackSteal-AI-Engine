@@ -167,6 +167,18 @@ else
 	print("FAIL OverflowCrack.lua: " .. tostring(ocErr))
 end
 
+local da = io.open("DeltaAgent.lua", "r")
+assert(da, "missing DeltaAgent.lua")
+local daSrc = da:read("*a")
+da:close()
+local daChunk, daErr = loadstring(daSrc, "DeltaAgent.lua")
+if daChunk then
+	print("OK   DeltaAgent.lua (parses raw)")
+else
+	failures = failures + 1
+	print("FAIL DeltaAgent.lua: " .. tostring(daErr))
+end
+
 if failures > 0 then
 	print("\n" .. failures .. " failure(s)")
 	os.exit(1)
