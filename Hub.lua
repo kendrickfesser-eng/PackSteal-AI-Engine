@@ -4,16 +4,15 @@
     Execute with:
       loadstring(game:HttpGet("https://raw.githubusercontent.com/kendrickfesser-eng/PackSteal-AI-Engine/main/Hub.lua"))()
 
-    What it does:
-      • Downloads the PackAI engine modules straight from the GitHub repo
-        (raw.githubusercontent.com), so the loader stays small and always
-        runs the latest committed code.
-      • Wires them together with a require shim (no Roblox instances needed).
-      • Starts the AI engine (observe → decide → acquire → return → deliver)
-        and shows the cosmetic PRESETS-style hub window.
-      • RightControl toggles the hub window.
-      • Everything is exposed as _G.PackAI for the console:
-        _G.PackAI.AI:status() / :stop() / :resetLearning()
+    Delta/executor compatible: this loader is plain Lua (no type
+    annotations), and it strips Luau annotations from the downloaded modules
+    with tools/LuauStrip.lua before loadstring — verified by CI on every push.
+
+    • Downloads the PackAI engine modules straight from GitHub raw.
+    • Starts the AI engine (observe → decide → acquire → return → deliver)
+      and shows the cosmetic PRESETS-style hub window.
+    • RightControl toggles the hub window.
+    • Console: _G.PackAI.AI:status() / :stop() / :resetLearning()
 ]]
 
 print("[PackHub] Loader booting...")
@@ -24,7 +23,7 @@ task.wait(0.25)
 -- ============================================================
 -- 0. HTTP (multiple executor fallbacks)
 -- ============================================================
-local function httpGet(url: string): string?
+local function httpGet(url)
 	if type(request) == "function" then
 		local ok, res = pcall(request, { Url = url, Method = "GET" })
 		if ok and type(res) == "table" and res.Body and #res.Body > 50 then return res.Body end
@@ -44,48 +43,76 @@ local function httpGet(url: string): string?
 	return nil
 end
 
-local BASE = "https://raw.githubusercontent.com/kendrickfesser-eng/PackSteal-AI-Engine/main/src/ReplicatedStorage/PackAI/"
+local ROOT = "https://raw.githubusercontent.com/kendrickfesser-eng/PackSteal-AI-Engine/main/"
+local BASE = ROOT .. "src/ReplicatedStorage/PackAI/"
 
 -- ============================================================
--- 1. Module system: fetch sources, rewrite requires, loadstring
+-- 1. Luau annotation stripper (plain Lua, CI-tested)
 -- ============================================================
-local loaded: {[string]: any} = {}
+local strip
+do
+	local src = httpGet(ROOT .. "tools/LuauStrip.lua")
+	if not src then
+		warn("[PackHub] could not download LuauStrip.lua — aborting (modules use Luau annotations)")
+		return
+	end
+	local fn, err = loadstring(src, "LuauStrip")
+	if not fn then
+		warn("[PackHub] LuauStrip failed to compile: " .. tostring(err))
+		return
+	end
+	local ok, res = pcall(fn)
+	if not ok or type(res) ~= "table" or type(res.strip) ~= "function" then
+		warn("[PackHub] LuauStrip failed to run: " .. tostring(res))
+		return
+	end
+	strip = res.strip
+end
 
-_G.PACKAI_REQUIRE = function(name: string)
+-- ============================================================
+-- 2. Module system: fetch, strip, rewrite requires, loadstring
+-- ============================================================
+local loaded = {}
+
+_G.PACKAI_REQUIRE = function(name)
 	local m = loaded[name]
 	if not m then error("[PackHub] module not loaded yet: " .. tostring(name), 2) end
 	return m
 end
 
--- Load order = dependency order (every module only requires ones before it)
+-- Load order = dependency order (every module only requires earlier ones)
 local LOAD_ORDER = {
-	"Config",            -- feature detection / tunables (no deps)
-	"LearningMemory",    -- Config
-	"PursuitMonitor",    -- Config
-	"PackDetector",      -- Config, LearningMemory
-	"TraversalAnalyzer", -- Config, LearningMemory
-	"PerformanceEvaluator", -- LearningMemory
-	"ObservationEngine", -- Config, PackDetector, PursuitMonitor
-	"RoutePlanner",      -- Config, TraversalAnalyzer, PursuitMonitor, LearningMemory
-	"NavigationController", -- Config, TraversalAnalyzer, RoutePlanner, LearningMemory
-	"CarryingController", -- Config, ObservationEngine, LearningMemory
+	"Config",                -- feature detection / tunables (no deps)
+	"LearningMemory",        -- Config
+	"PursuitMonitor",        -- Config
+	"PackDetector",          -- Config, LearningMemory
+	"TraversalAnalyzer",     -- Config, LearningMemory
+	"PerformanceEvaluator",  -- LearningMemory
+	"ObservationEngine",     -- Config, PackDetector, PursuitMonitor
+	"RoutePlanner",          -- Config, TraversalAnalyzer, PursuitMonitor, LearningMemory
+	"NavigationController",  -- Config, TraversalAnalyzer, RoutePlanner, LearningMemory
+	"CarryingController",    -- Config, ObservationEngine, LearningMemory
 	"AcquisitionController", -- Config, PackDetector, CarryingController, LearningMemory
-	"DeliveryController", -- Config, CarryingController, LearningMemory
-	"RecoveryManager",   -- Config, ObservationEngine, CarryingController, NavigationController, LearningMemory
-	"DecisionEngine",    -- Config, PackDetector, LearningMemory, PursuitMonitor
-	"AIController",      -- everything above
-	"HubUI",             -- no PackAI deps
+	"DeliveryController",    -- Config, CarryingController, LearningMemory
+	"RecoveryManager",       -- Config, ObservationEngine, CarryingController, NavigationController, LearningMemory
+	"DecisionEngine",        -- Config, PackDetector, LearningMemory, PursuitMonitor
+	"AIController",          -- everything above
+	"HubUI",                 -- no PackAI deps
 }
 
-local function loadOne(name: string): boolean
+local function loadOne(name)
 	local src = httpGet(BASE .. name .. ".lua")
 	if not src then
 		warn("[PackHub] could not download module: " .. name)
 		return false
 	end
-	-- rewrite the repo's `require(script.Parent:WaitForChild("X"))` pattern
-	src = src:gsub('require%(script%.Parent:WaitForChild%("([%w]+)"%)%)', '_G.PACKAI_REQUIRE("%1")')
-	local fn, err = loadstring(src, name)
+	local okStrip, stripped = pcall(strip, src)
+	if not okStrip or type(stripped) ~= "string" then
+		warn("[PackHub] stripper failed on module " .. name .. ": " .. tostring(stripped))
+		return false
+	end
+	stripped = stripped:gsub('require%(script%.Parent:WaitForChild%("([%w]+)"%)%)', '_G.PACKAI_REQUIRE("%1")')
+	local fn, err = loadstring(stripped, name)
 	if not fn then
 		warn("[PackHub] syntax error in module " .. name .. ": " .. tostring(err))
 		return false
@@ -96,6 +123,7 @@ local function loadOne(name: string): boolean
 		return false
 	end
 	loaded[name] = res
+	print("[PackHub] loaded " .. name)
 	return true
 end
 
@@ -110,14 +138,12 @@ local PackAI = loaded
 _G.PackAI = PackAI
 
 -- ============================================================
--- 2. Start engine + hub UI
+-- 3. Start engine + hub UI
 -- ============================================================
-local Config = PackAI.Config
-Config.probe()
+PackAI.Config.probe()
 
--- Session-only learning by default in-game (no writefile assumption);
--- flip PersistLearning to true to save memory between sessions.
--- Config.TUNABLES.PersistLearning = true
+-- Session-only learning by default in-game; uncomment to persist:
+-- _G.PackAI.Config.TUNABLES.PersistLearning = true
 
 PackAI.AI:start()
 PackAI.HubUI.show()
