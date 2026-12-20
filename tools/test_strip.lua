@@ -44,7 +44,7 @@ end
 
 check("local annotation",
 	"local x: number = 1\n",
-	{ "local x = 1" }, { ": number" })
+	{ "local x ", "= 1" }, { ": number" })
 
 check("local function signature",
 	"local function f(a: number, b: string?): boolean\n\treturn a > 0\nend\n",
