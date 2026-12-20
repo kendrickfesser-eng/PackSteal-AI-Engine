@@ -22,6 +22,9 @@ ReplicatedStorage
    ├─ NavigationController
    ├─ ObservationEngine
    ├─ PackDetector
+   ├─ BaseFinder         (own-plot detection — never another player's base)
+   ├─ Mover              (fast travel: verified hops, ground snap, fallback)
+   ├─ DeepScan           (find content the engine does not handle yet)
    ├─ PerformanceEvaluator
    ├─ PursuitMonitor
    ├─ RecoveryManager
@@ -49,11 +52,35 @@ it — the rest runs fine without).
 | Pack instances | CollectionService tags **or** `PackId` attribute + `ProximityPrompt` | PackDetector |
 | Steal interaction | `StealPrompt` (ActionText/ObjectText contains steal) → executor prompt fire or `InputHoldBegin/End` | AcquisitionController |
 | Carrying state | server attribute (`Stealing`/`Carrying`/…) **or** `CarryState` RemoteFunction **or** `FX.PackGrab` event — visual tools never count | CarryingController |
-| Movement | `Humanoid.WalkSpeed` + optional `Shared.Configs.SpeedConfig`, jump, sprint attribute/tool, verified return/teleport remote | TraversalAnalyzer |
+| Movement | `Mover`: verified CFrame hops (rate limited), ground snap, walk fallback, sidestep, teleport for long haul, fall recovery | Mover + TraversalAnalyzer |
 | Map geometry | stage/plot/safe-zone instances with real BaseParts (anchors validated, not name-guessed) | RoutePlanner |
 | Pursuit | real Player characters or tagged/attributed enemy models with HumanoidRootPart; only when moving toward you | PursuitMonitor |
-| Base & slots | plot whose descendants carry your `OwnerId`/`HatcheryOwner`; pads with `SlotIndex`/pad/slot naming, occupancy checked | DeliveryController |
-| Placement | `Packs.PlaceOwned` / `PackAI.PlacePack` — server accept **plus** carry-state clear, else failure | DeliveryController |
+| Base & slots | **positive ownership evidence only** (`OwnerId`/`HatcheryOwner`/values/text/own packs/RespawnLocation/first spawn); otherwise the spawn point, never a guessed plot | BaseFinder |
+| Placement | `Packs.PlaceOwned` / `PackAI.PlacePack` — carry-state clear **or** a pack appearing on the pad, else failure | DeliveryController |
+| Unknown content | whole-map walk + remote/tag inventory, signatures the engine does not handle are reported as NEW | DeepScan |
+
+## v4 changes (fast steal + own base + luck targeting + deep scan)
+
+* **Fixed the reason the AI never reached the pack**: `PursuitMonitor.segmentDanger`
+  called `distanceToSegment`, which was declared later as a `local`, so every
+  route plan threw and `Nav.navigate` returned false. It is now defined before
+  first use.
+* **`Mover`** replaces walk-only navigation: frame-paced verified hops
+  (`HopStep` 150, `HopStudsPerSecond` 900), ground snap via raycast, walk-speed
+  fallback when a hop is blocked, sidestep around geometry, verified teleport
+  only for long hauls, and fall recovery. No fixed sleeps.
+* **`BaseFinder`** decides which plot is yours from positive evidence and
+  refuses to guess — the engine can no longer walk into another player's base.
+  If no plot is proven yours, it returns the spawn point.
+* **Luck targeting**: `PackDetector` scores every pack by luck multiplier
+  (instance attributes `Luck`/`LuckMultiplier`/… then `Shared.Configs.PacksConfig`),
+  with rarity/mutation/weight as tie-breakers. `Steal Best Luck Pack` takes the
+  highest-luck reachable pack.
+* **`DeepScan`** streams every stage/plot, walks the map, and reports packs,
+  interactables, pads, safe zones, CollectionService tags and every remote,
+  split into used / recognised-but-unused / unknown. New signatures are listed.
+* Faster everything: decision interval 0.1s, acquire verify 1.4s, delivery
+  throttle 0.12s, delivery verify 2.5s, blacklist 8s.
 
 Anything it cannot verify is marked unavailable and the engine routes around
 it. Remote names are probed live in `Config.probe()` — nothing is invented.
