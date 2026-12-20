@@ -24,6 +24,11 @@
       overflow_dump_runtime = true       save the 1.2MB runtime to overflow_runtime_dump.lua
       overflow_skip_checksum= true       accept a modified runtime body
     (HTTP logging and runtime dumping are on by default here.)
+
+    Key lookup order: getgenv().overflow_key, then the script_key global the
+    loader reads itself, then "" — the runtime (v4_bootstrapper) does string
+    work on its credential and dies with "argument #1 expects a string, but
+    table was passed" when it gets nil and falls back to the handoff table.
 ]]
 
 local LOADER_URL = "https://flowauth.net/v1/loaders/5938e6cec7cef68499c1c99f0d522a3f.lua"
@@ -103,6 +108,17 @@ patch(
 	"local keyless=false",
 	"local keyless=(function() local ok,e=pcall(getgenv); return ok and type(e)=='table' and e.overflow_keyless==true end)()",
 	"keyless switch"
+)
+
+-- 2b) after the loader's own script_key lookup, make sure the runtime always
+--     gets a string credential ("" = FlowAuth's empty-key slot). Passing nil
+--     made the runtime hand its handoff table to a string function:
+--     "argument #1 expects a string, but table was passed".
+patch(
+	'local spawn=member(task,"spawn")',
+	'if type(credential)~="string"then credential="" end;'
+		.. 'local spawn=member(task,"spawn")',
+	"credential fallback to empty string"
 )
 
 -- 3) accept a modified runtime (length + Adler-32 gates)

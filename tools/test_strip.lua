@@ -155,6 +155,18 @@ else
 	print("FAIL Hub.lua: " .. tostring(hubErr))
 end
 
+local oc = io.open("OverflowCrack.lua", "r")
+assert(oc, "missing OverflowCrack.lua")
+local ocSrc = oc:read("*a")
+oc:close()
+local ocChunk, ocErr = loadstring(ocSrc, "OverflowCrack.lua")
+if ocChunk then
+	print("OK   OverflowCrack.lua (parses raw)")
+else
+	failures = failures + 1
+	print("FAIL OverflowCrack.lua: " .. tostring(ocErr))
+end
+
 if failures > 0 then
 	print("\n" .. failures .. " failure(s)")
 	os.exit(1)
