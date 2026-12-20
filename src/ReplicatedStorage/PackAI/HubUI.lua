@@ -1,384 +1,434 @@
---!strict
--- PackAI/HubUI.lua — PRESENTATION ONLY. Cosmetic script-hub window styled
--- after a dark "PRESETS" panel: sidebar logo, header row with Save Presets /
--- Customize Colors / Reset to Defaults / close, a grid of preset cards with
--- mini widgets, and accent color swatches. It owns NO engine logic: the AI
--- modules do not depend on it, and it never invokes remotes. Hook it up
--- optionally with HubUI.show() / HubUI.hide() / HubUI.toggle().
+-- PackAI/HubUI.lua — Rayfield control window (executor only).
+-- The AI stays idle until you press one of these buttons:
+--   Steal tab        scan packs, pick a target, steal best/selected, stop
+--   Return & Deliver return home, deliver at base, drop carried pack
+--   Learning         performance report, reset / save / load memory
+--   Diagnostics      capabilities, observation, traversal, status, auto-brain
+-- Uses _G.PackAI (set by Hub.lua after the modules are loaded).
 
-local Players = game:GetService("Players")
-local UserInputService = game:GetService("UserInputService")
-local TweenService = game:GetService("TweenService")
-
-local LP = Players.LocalPlayer
 local HubUI = {}
 
 -- ============================================================
--- Theme / accent presets (colors sampled from the reference panel)
+-- HTTP
 -- ============================================================
-local ACCENTS = {
-	{ name = "Lemon",     a = Color3.fromRGB(79, 124, 255), b = Color3.fromRGB(123, 97, 255) },
-	{ name = "Midnight",  a = Color3.fromRGB(109, 93, 246), b = Color3.fromRGB(31, 138, 138) },
-	{ name = "Crimson",   a = Color3.fromRGB(229, 72, 77),  b = Color3.fromRGB(122, 31, 43) },
-	{ name = "Emerald",   a = Color3.fromRGB(34, 197, 94),  b = Color3.fromRGB(13, 148, 136) },
-	{ name = "Softspace", a = Color3.fromRGB(168, 85, 247), b = Color3.fromRGB(236, 72, 153) },
-	{ name = "Carbon",    a = Color3.fromRGB(251, 146, 60), b = Color3.fromRGB(194, 65, 12) },
+local function httpGet(url)
+	if type(request) == "function" then
+		local ok, res = pcall(request, { Url = url, Method = "GET" })
+		if ok and type(res) == "table" and res.Body and #res.Body > 50 then return res.Body end
+	end
+	if syn and syn.request then
+		local ok, res = pcall(syn.request, { Url = url, Method = "GET" })
+		if ok and type(res) == "table" and res.Body and #res.Body > 50 then return res.Body end
+	end
+	if http and http.request then
+		local ok, res = pcall(http.request, { Url = url, Method = "GET" })
+		if ok and type(res) == "table" and res.Body and #res.Body > 50 then return res.Body end
+	end
+	if game and game.HttpGet then
+		local ok, body = pcall(function() return game:HttpGet(url, true) end)
+		if ok and type(body) == "string" and #body > 50 then return body end
+	end
+	return nil
+end
+
+local RAYFIELD_URLS = {
+	"https://sirius.menu/rayfield",
+	"https://raw.githubusercontent.com/SiriusSoftwareLtd/Rayfield/main/source.lua",
+	"https://cdn.jsdelivr.net/gh/SiriusSoftwareLtd/Rayfield@main/source.lua",
 }
 
-local COLORS = {
-	window = Color3.fromRGB(15, 15, 20),
-	windowStroke = Color3.fromRGB(42, 42, 54),
-	sidebar = Color3.fromRGB(19, 19, 26),
-	cardTop = Color3.fromRGB(30, 27, 41),
-	cardBottom = Color3.fromRGB(20, 20, 28),
-	widget = Color3.fromRGB(34, 32, 46),
-	widgetBtn = Color3.fromRGB(44, 42, 58),
-	text = Color3.fromRGB(238, 238, 244),
-	textDim = Color3.fromRGB(154, 157, 172),
-	textFaint = Color3.fromRGB(110, 113, 128),
-}
-
-local currentAccent = 1
-local gui: ScreenGui? = nil
-local accentListeners: { (Color3, Color3) -> () } = {}
-
 -- ============================================================
--- Instance helper
+-- State
 -- ============================================================
-local function create(className: string, props: {[string]: any}, children: {Instance}?): Instance
-	local inst = Instance.new(className)
-	for k, v in pairs(props) do
-		(inst :: any)[k] = v
-	end
-	if children then
-		for _, child in ipairs(children) do child.Parent = inst end
-	end
-	return inst
+local Rayfield = nil
+local window = nil
+local targetDropdown = nil
+local targetOptionToId = {}
+local selectedTargetLabel = "Best (auto)"
+local busy = false
+local autoOn = false
+
+local function engine()
+	return _G.PackAI
 end
 
-local function label(props: {[string]: any}): TextLabel
-	local defaults = {
-		BackgroundTransparency = 1, Font = Enum.Font.Gotham, TextColor3 = COLORS.text,
-		TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left,
-	}
-	for k, v in pairs(defaults) do if props[k] == nil then props[k] = v end end
-	return create("TextLabel", props) :: TextLabel
+local function out(msg)
+	print("[PackAI] " .. tostring(msg))
 end
 
-local function corner(radius: number): UICorner
-	return create("UICorner", { CornerRadius = UDim.new(0, radius) }) :: UICorner
-end
-
--- ============================================================
--- Build
--- ============================================================
-function HubUI.show()
-	if gui then gui:Destroy() ; gui = nil end
-	table.clear(accentListeners)
-	local pg = LP:FindFirstChildOfClass("PlayerGui") or LP:WaitForChild("PlayerGui")
-
-	gui = create("ScreenGui", {
-		Name = "PackHubUI", ResetOnSpawn = false, IgnoreGuiInset = true,
-		DisplayOrder = 1000, Parent = pg,
-	}) :: ScreenGui
-
-	-- Root window --------------------------------------------------
-	local root = create("Frame", {
-		Name = "Root", Size = UDim2.fromOffset(720, 470),
-		Position = UDim2.new(0.5, 0, 0.5, 0), AnchorPoint = Vector2.new(0.5, 0.5),
-		BackgroundColor3 = COLORS.window, BorderSizePixel = 0, Parent = gui,
-	}) :: Frame
-	corner(14).Parent = root
-	create("UIStroke", { Color = COLORS.windowStroke, Thickness = 1, Parent = root })
-	create("UIScale", { Scale = 1, Parent = root })
-
-	-- Sidebar ------------------------------------------------------
-	local sidebar = create("Frame", {
-		Name = "Sidebar", Size = UDim2.new(0, 56, 1, 0),
-		BackgroundColor3 = COLORS.sidebar, BorderSizePixel = 0, Parent = root,
-	}) :: Frame
-	corner(14).Parent = sidebar
-
-	local logo = create("Frame", {
-		Name = "Logo", Size = UDim2.fromOffset(34, 34), Position = UDim2.new(0.5, 0, 0, 12),
-		AnchorPoint = Vector2.new(0.5, 0), BackgroundColor3 = Color3.fromRGB(28, 28, 38),
-		BorderSizePixel = 0, Parent = sidebar,
-	}) :: Frame
-	corner(10).Parent = logo
-	local logoStroke = create("UIStroke", { Color = COLORS.windowStroke, Thickness = 1, Parent = logo })
-	create("ImageLabel", {
-		BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1),
-		Image = "rbxassetid://3926307971", ImageRectOffset = Vector2.new(964, 204),
-		ImageRectSize = Vector2.new(36, 36), ImageColor3 = COLORS.textDim, Parent = logo,
-	})
-
-	local navData = { { icon = true }, { icon = true }, { icon = true } }
-	for i, item in ipairs(navData) do
-		local nav = create("Frame", {
-			Name = "Nav" .. i, Size = UDim2.fromOffset(28, 28), Position = UDim2.new(0.5, 0, 0, 66 + (i - 1) * 36),
-			AnchorPoint = Vector2.new(0.5, 0), BackgroundColor3 = i == 1 and COLORS.widget or COLORS.sidebar,
-			BorderSizePixel = 0, Parent = sidebar,
-		}) :: Frame
-		corner(8).Parent = nav
-		create("Frame", {
-			Size = UDim2.fromOffset(12, 12), Position = UDim2.new(0.5, 0, 0.5, 0),
-			AnchorPoint = Vector2.new(0.5, 0.5), BackgroundColor3 = i == 1 and COLORS.text or COLORS.textFaint,
-			BorderSizePixel = 0, Parent = nav,
-			ZIndex = 2,
-		}, { corner(3) })
-	end
-
-	-- Accent listener for the active nav dot
-	local activeDot = sidebar:FindFirstChild("Nav1") and (sidebar:FindFirstChild("Nav1") :: Frame):FindFirstChildWhichIsA("Frame")
-	if activeDot then
-		accentListeners[#accentListeners + 1] = function(a: Color3)
-			activeDot.BackgroundColor3 = a
-		end
-	end
-
-	-- Header -------------------------------------------------------
-	local header = create("Frame", {
-		Name = "Header", Size = UDim2.new(1, -80, 0, 64),
-		Position = UDim2.fromOffset(72, 10), BackgroundTransparency = 1, Parent = root,
-	}) :: Frame
-	label({
-		Name = "Title", Text = "PRESETS", Font = Enum.Font.GothamBlack, TextSize = 21,
-		Position = UDim2.fromOffset(2, 4), Parent = header,
-	})
-	label({
-		Name = "Desc1", Text = "A saved theme is the colors, shape, and font. Customize colors", TextSize = 11,
-		TextColor3 = COLORS.textFaint, Position = UDim2.fromOffset(2, 32), Parent = header,
-	})
-	label({
-		Name = "Desc2", Text = "and how they fit you", TextSize = 11,
-		TextColor3 = COLORS.textFaint, Position = UDim2.fromOffset(2, 46), Parent = header,
-	})
-
-	-- Top-right controls -------------------------------------------
-	local controls = create("Frame", {
-		Name = "Controls", Size = UDim2.new(0, 320, 0, 22),
-		Position = UDim2.new(1, -336, 0, 14), BackgroundTransparency = 1, Parent = root,
-	}) :: Frame
-	create("UIListLayout", {
-		FillDirection = Enum.FillDirection.Horizontal, VerticalAlignment = Enum.VerticalAlignment.Center,
-		HorizontalAlignment = Enum.HorizontalAlignment.Right, Padding = UDim.new(0, 14), Parent = controls,
-	})
-
-	local function headerButton(name: string, iconColor: Color3, onClick: (() -> ())?)
-		local btn = create("TextButton", {
-			Name = name, Text = name, Font = Enum.Font.GothamMedium, TextSize = 11,
-			TextColor3 = COLORS.textDim, BackgroundTransparency = 1,
-			AutoButtonColor = false, Parent = controls,
-		}) :: TextButton
-		create("Frame", { -- icon dot
-			Size = UDim2.fromOffset(6, 6), Position = UDim2.new(0, -10, 0.5, 0),
-			AnchorPoint = Vector2.new(0, 0.5), BackgroundColor3 = iconColor,
-			BorderSizePixel = 0, Parent = btn, ZIndex = 2,
-		}, { corner(3) })
-		if onClick then
-			btn.MouseButton1Click:Connect(onClick)
-		end
-		btn.MouseEnter:Connect(function() btn.TextColor3 = COLORS.text end)
-		btn.MouseLeave:Connect(function() btn.TextColor3 = COLORS.textDim end)
-		return btn
-	end
-
-	local dotA = ACCENTS[currentAccent].a
-	headerButton("Save Presets", dotA, function() end)
-	headerButton("Customize Colors", ACCENTS[currentAccent].b, function() end)
-	headerButton("Reset to Defaults", COLORS.textFaint, function() HubUI.setAccent(1) end)
-	local closeBtn = create("TextButton", {
-		Name = "Close", Text = "✕", Font = Enum.Font.GothamBold, TextSize = 13,
-		TextColor3 = COLORS.textDim, BackgroundTransparency = 1, Size = UDim2.fromOffset(20, 20),
-		Position = UDim2.new(1, -26, 0, 14), AutoButtonColor = false, Parent = root,
-	}) :: TextButton
-	closeBtn.MouseButton1Click:Connect(function() HubUI.hide() end)
-
-	-- Preset card grid ---------------------------------------------
-	local grid = create("ScrollingFrame", {
-		Name = "Grid", Size = UDim2.new(1, -88, 1, -92), Position = UDim2.fromOffset(72, 74),
-		BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 2,
-		ScrollBarImageColor3 = COLORS.textFaint, CanvasSize = UDim2.new(0, 0, 0, 0),
-		Parent = root,
-	}) :: ScrollingFrame
-	create("UIGridLayout", {
-		CellSize = UDim2.fromOffset(200, 150), CellPadding = UDim2.fromOffset(14, 14),
-		SortOrder = Enum.SortOrder.LayoutOrder, Parent = grid,
-	})
-
-	for i, preset in ipairs(ACCENTS) do
-		HubUI.buildCard(grid, i, preset)
-	end
-
-	-- Dragging (header area) ---------------------------------------
-	HubUI.makeDraggable(root, header, sidebar)
-
-	return gui
-end
-
--- ============================================================
--- Preset card
--- ============================================================
-function HubUI.buildCard(grid: ScrollingFrame, index: number, preset: any)
-	local selected = index == currentAccent
-	local card = create("Frame", {
-		Name = "Card_" .. preset.name, LayoutOrder = index,
-		BackgroundColor3 = COLORS.cardBottom, BorderSizePixel = 0, Parent = grid,
-	}) :: Frame
-	corner(12).Parent = card
-	local stroke = create("UIStroke", {
-		Color = selected and preset.a or COLORS.windowStroke, Thickness = selected and 1.5 or 1, Parent = card,
-	})
-	create("UIGradient", {
-		Color = ColorSequence.new(COLORS.cardTop, COLORS.cardBottom),
-		Rotation = 90, Parent = card,
-	})
-
-	-- Notification widget (top): dot + "Delivery Update" + subtitle
-	local dot = create("Frame", {
-		Name = "Dot", Size = UDim2.fromOffset(8, 8), Position = UDim2.fromOffset(14, 16),
-		BackgroundColor3 = preset.a, BorderSizePixel = 0, Parent = card,
-	}) :: Frame
-	corner(4).Parent = dot
-	label({
-		Text = "Delivery Update", Font = Enum.Font.GothamBold, TextSize = 13,
-		Position = UDim2.fromOffset(30, 10), Parent = card,
-	})
-	label({
-		Text = "Your order #10 is ready", TextSize = 10, TextColor3 = COLORS.textFaint,
-		Position = UDim2.fromOffset(30, 28), Parent = card,
-	})
-
-	-- Mini widget: "Vehicle Menu" row + "Open Trunk" button
-	local widget = create("Frame", {
-		Name = "Widget", Size = UDim2.new(1, -24, 0, 46), Position = UDim2.fromOffset(12, 50),
-		BackgroundColor3 = COLORS.widget, BorderSizePixel = 0, Parent = card,
-	}) :: Frame
-	corner(10).Parent = widget
-	label({
-		Text = "Vehicle Menu", Font = Enum.Font.GothamMedium, TextSize = 11,
-		Position = UDim2.fromOffset(10, 6), Parent = widget,
-	})
-	local trunk = create("Frame", {
-		Name = "Trunk", Size = UDim2.new(1, -20, 0, 18), Position = UDim2.fromOffset(10, 24),
-		BackgroundColor3 = COLORS.widgetBtn, BorderSizePixel = 0, Parent = widget,
-	}) :: Frame
-	corner(8).Parent = trunk
-	label({
-		Text = "Open Trunk", TextSize = 10, TextColor3 = COLORS.textDim,
-		Position = UDim2.fromOffset(8, 2), Parent = trunk,
-	})
-
-	-- Bottom-left: accent swatch pills + name
-	local pillA = create("Frame", {
-		Name = "PillA", Size = UDim2.fromOffset(12, 12), Position = UDim2.fromOffset(14, 118),
-		BackgroundColor3 = preset.a, BorderSizePixel = 0, Parent = card,
-	}) :: Frame
-	corner(4).Parent = pillA
-	local pillB = create("Frame", {
-		Name = "PillB", Size = UDim2.fromOffset(12, 12), Position = UDim2.fromOffset(30, 118),
-		BackgroundColor3 = preset.b, BorderSizePixel = 0, Parent = card,
-	}) :: Frame
-	corner(4).Parent = pillB
-	label({
-		Text = preset.name, TextSize = 10, TextColor3 = COLORS.textDim,
-		Position = UDim2.fromOffset(48, 116), Parent = card,
-	})
-
-	-- Selected card shows a white "Return to Defaults" pill (as in reference)
-	if selected then
-		local reset = create("TextButton", {
-			Name = "ReturnToDefaults", Text = "Return to Defaults", Font = Enum.Font.GothamMedium,
-			TextSize = 10, TextColor3 = Color3.fromRGB(20, 20, 26), BackgroundColor3 = COLORS.text,
-			Size = UDim2.fromOffset(96, 22), Position = UDim2.new(1, -106, 1, -32),
-			AutoButtonColor = false, BorderSizePixel = 0, Parent = card,
-		}) :: TextButton
-		corner(8).Parent = reset
-		reset.MouseButton1Click:Connect(function() HubUI.setAccent(1) end)
-	end
-
-	-- Clicking a card selects that accent
-	card.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			HubUI.setAccent(index)
-		end
-	end)
-
-	-- Keep stroke/dot in sync when accents change
-	accentListeners[#accentListeners + 1] = function(a: Color3)
-		stroke.Color = (index == currentAccent) and a or COLORS.windowStroke
-		stroke.Thickness = (index == currentAccent) and 1.5 or 1
-		dot.BackgroundColor3 = a
-	end
-end
-
--- ============================================================
--- Accent switching + helpers
--- ============================================================
-function HubUI.setAccent(index: number)
-	if not ACCENTS[index] then return end
-	currentAccent = index
-	local a, b = ACCENTS[index].a, ACCENTS[index].b
-	for _, fn in ipairs(accentListeners) do
-		pcall(fn, a, b)
-	end
-	-- retint header icon dots
-	if gui then
-		local controls = gui:FindFirstChild("Root") and (gui:FindFirstChild("Root") :: Frame):FindFirstChild("Controls")
-		if controls then
-			local i = 0
-			for _, child in ipairs(controls:GetChildren()) do
-				if child:IsA("TextButton") then
-					local icon = child:FindFirstChildWhichIsA("Frame")
-					if icon then
-						i += 1
-						local col = (i == 1 and a) or (i == 2 and b) or COLORS.textFaint
-						TweenService:Create(icon, TweenInfo.new(0.2), { BackgroundColor3 = col }):Play()
-					end
+local function loadRayfield()
+	for _, url in ipairs(RAYFIELD_URLS) do
+		local src = httpGet(url)
+		if src then
+			local fn = loadstring(src)
+			if fn then
+				local ok, res = pcall(fn)
+				if ok then
+					if type(res) == "table" and res.CreateWindow then return res end
+					if type(_G.Rayfield) == "table" and _G.Rayfield.CreateWindow then return _G.Rayfield end
 				end
 			end
 		end
 	end
+	return nil
 end
 
-function HubUI.makeDraggable(root: Frame, ...: GuiObject)
-	local dragging = false
-	local dragStart, startPos
-	local input = UserInputService
-	for _, handle in ipairs({ ... }) do
-		handle.InputBegan:Connect(function(io)
-			if io.UserInputType == Enum.UserInputType.MouseButton1 or io.UserInputType == Enum.UserInputType.Touch then
-				dragging = true
-				dragStart = io.Position
-				startPos = root.Position
-			end
-		end)
+-- ============================================================
+-- Pack helpers
+-- ============================================================
+local function describePack(e)
+	if type(e) ~= "table" then return "?" end
+	return ("%s | id=%s | rarity=%s | weight=%s | type=%s"):format(
+		tostring(e.name), tostring(e.id), tostring(e.rarity or e.rarityRank or "?"),
+		tostring(e.weight or 0), tostring(e.packType or "?"))
+end
+
+local function scanAndReport()
+	local P = engine()
+	if not P then out("engine not ready") return {} end
+	local packs = P.PackDetector.scan(true)
+	out(("scan: %d pack(s) found"):format(#packs))
+	for i = 1, math.min(#packs, 12) do
+		out(("  [%d] %s"):format(i, describePack(packs[i])))
 	end
-	input.InputChanged:Connect(function(io)
-		if dragging and (io.UserInputType == Enum.UserInputType.MouseMovement or io.UserInputType == Enum.UserInputType.Touch) then
-			local delta = io.Position - (dragStart :: Vector3)
-			root.Position = UDim2.new(
-				startPos.X.Scale, startPos.X.Offset + delta.X,
-				startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+	return packs
+end
+
+local function refreshDropdown(packs)
+	if not targetDropdown then return end
+	local options = { "Best (auto)" }
+	targetOptionToId = { ["Best (auto)"] = nil }
+	for i = 1, math.min(#packs, 25) do
+		local e = packs[i]
+		local label = ("%d. %s (%s)"):format(i, tostring(e.name), tostring(e.rarity or e.packType or "?"))
+		options[#options + 1] = label
+		targetOptionToId[label] = e.id
+	end
+	pcall(function() targetDropdown:Refresh(options, true) end)
+end
+
+local function pickTarget(packs)
+	if type(packs) ~= "table" or #packs == 0 then return nil end
+	local P = engine()
+	local id = targetOptionToId[selectedTargetLabel]
+	if id ~= nil then
+		for _, e in ipairs(packs) do
+			if tostring(e.id) == tostring(id) then return e end
+		end
+	end
+	for _, e in ipairs(packs) do
+		if P and P.PackDetector.isAvailable(e) then return e end
+	end
+	return nil
+end
+
+-- ============================================================
+-- Actions
+-- ============================================================
+local function runJourney(pack)
+	local P = engine()
+	if not P then out("engine not ready") return end
+	if busy then out("a journey is already running — wait or press Stop") return end
+	if not pack then out("no pack to steal — press Scan Packs first") return end
+	busy = true
+	out(("stealing %s (%s) ..."):format(tostring(pack.name), tostring(pack.id)))
+	task.spawn(function()
+		local ok, err = pcall(function() P.AI.runJourney(pack) end)
+		busy = false
+		if ok then
+			out(("journey finished: state=%s cycles=%s"):format(
+				tostring(P.AI.state), tostring(P.AI.cycleCount)))
+		else
+			out("journey error: " .. tostring(err))
 		end
 	end)
-	input.InputEnded:Connect(function(io)
-		if io.UserInputType == Enum.UserInputType.MouseButton1 or io.UserInputType == Enum.UserInputType.Touch then
-			dragging = false
-		end
+end
+
+local function stopAll()
+	local P = engine()
+	if P then pcall(function() P.AI.stop() end) end
+	busy = false
+	autoOn = false
+	out("stopped (navigation cancelled, carry listeners off)")
+end
+
+local function returnHome()
+	local P = engine()
+	if not P then return end
+	local obs = P.Observation.latest(1)
+	local base = obs and obs.base
+	local basePos = base and base.position
+	if not basePos then out("return: base not found in observation") return end
+	out("returning home ...")
+	local arrived = P.Navigation.navigate(basePos, obs, function()
+		return not P.Carrying.confirm() -- stop if the carry ends unexpectedly
 	end)
+	out(("return: arrived=%s abort=%s recalcs=%s"):format(
+		tostring(arrived), tostring(P.Navigation.abortReason), tostring(P.Navigation.recalcsUsed)))
+end
+
+local function deliverAtBase()
+	local P = engine()
+	if not P then return end
+	local obs = P.Observation.latest(0.5)
+	local basePlot = obs and obs.base and obs.base.plot
+	local entry = P.Carrying.packRef
+	local ok, note = P.Delivery.deliver(entry, basePlot)
+	if ok then
+		out("delivered: " .. tostring(note))
+	else
+		local dropped, dnote = P.Delivery.dropAtBase(basePlot)
+		out(("deliver failed (%s); drop=%s (%s)"):format(tostring(note), tostring(dropped), tostring(dnote)))
+	end
+end
+
+local function dropAtBase()
+	local P = engine()
+	if not P then return end
+	local obs = P.Observation.latest(0.5)
+	local ok, note = P.Delivery.dropAtBase(obs and obs.base and obs.base.plot)
+	out(("drop: ok=%s note=%s"):format(tostring(ok), tostring(note)))
+end
+
+local function printStatus()
+	local P = engine()
+	if not P then return end
+	out(P.AI.status())
+	out(("carry now: %s | lastRejected: %s | rejections: %s"):format(
+		tostring(P.Carrying.confirm()), tostring(P.Acquisition.lastRejected),
+		tostring(P.Acquisition.rejectionCount)))
+end
+
+local function printObservation()
+	local P = engine()
+	if not P then return end
+	local obs = P.Observation.build()
+	local char = obs.character or {}
+	local base = obs.base or {}
+	local zone = obs.safeZone or {}
+	local pursuit = obs.pursuit or {}
+	local closest = pursuit.closest
+	out(("obs: char=%s | packs=%d | carrying=%s | base=%s | safeZone=%s inside=%s | threat=%s closest=%s"):format(
+		tostring(char.position), #(obs.packs or {}), tostring(obs.carrying),
+		tostring(base.position), tostring(zone.position), tostring(zone.inside),
+		tostring(pursuit.threat), closest and tostring(closest.distance) or "none"))
+end
+
+local function printCapabilities()
+	local P = engine()
+	if not P then return end
+	local caps = P.Config.Capabilities
+	out(("tags=%s stream=%s writefile=%s readfile=%s http=%s moveto=%s stealingAttr=%s graceAttr=%s"):format(
+		tostring(caps.HasTags), tostring(caps.HasStreamReq), tostring(caps.HasWriteFile),
+		tostring(caps.HasReadFile), tostring(caps.HasHttp), tostring(caps.HasMoveTo),
+		tostring(caps.StealingAttr), tostring(caps.GraceAttr)))
+	local names = {}
+	for path in pairs(caps.Remotes or {}) do names[#names + 1] = path end
+	table.sort(names)
+	out(("remotes (%d): %s"):format(#names, table.concat(names, ", ")))
+end
+
+local function printTraversal()
+	local P = engine()
+	if not P then return end
+	local methods = P.Traversal.Methods or {}
+	for name, info in pairs(methods) do
+		out(("  method %s: available=%s score=%s %s"):format(
+			tostring(name), tostring(info.available), tostring(info.score), tostring(info.describe or "")))
+	end
+	out(("walk speed: %s"):format(tostring(P.Traversal.MaxWalkSpeed)))
+end
+
+local function printPerformance()
+	local P = engine()
+	if not P then return end
+	out(P.Performance.formatted())
+	local name, val = P.Performance.topMethod()
+	out(("best method: %s (%s)"):format(tostring(name), tostring(val)))
+end
+
+-- ============================================================
+-- Window
+-- ============================================================
+function HubUI.show()
+	if window then return end
+	Rayfield = Rayfield or loadRayfield()
+	if not Rayfield then
+		warn("[PackAI] Rayfield could not be loaded — no control window")
+		return
+	end
+
+	window = Rayfield:CreateWindow({
+		Name = "Anime Pack Hub",
+		LoadingTitle = "Anime Pack Hub",
+		LoadingSubtitle = "AI engine control",
+		ConfigurationSaving = { Enabled = false },
+		KeySystem = false,
+	})
+
+	-- ---------------------------------------------------------- Steal
+	local stealTab = window:CreateTab("Steal", 4483362458)
+	stealTab:CreateSection("Packs")
+	stealTab:CreateParagraph({
+		Title = "Press a button to act",
+		Content = "The AI does nothing on its own. Scan lists packs; Steal runs the full cycle: travel → grab → carry → return → safe zone → deliver.",
+	})
+	stealTab:CreateButton({
+		Name = "🔍 Scan Packs (print list)",
+		Callback = function()
+			local packs = scanAndReport()
+			refreshDropdown(packs)
+		end,
+	})
+	targetDropdown = stealTab:CreateDropdown({
+		Name = "Target Pack",
+		Options = { "Best (auto)" },
+		CurrentOption = { "Best (auto)" },
+		Flag = "TargetPack",
+		Callback = function(option)
+			local v = type(option) == "table" and option[1] or option
+			selectedTargetLabel = tostring(v or "Best (auto)")
+			out("target: " .. selectedTargetLabel)
+		end,
+	})
+	stealTab:CreateButton({
+		Name = "⚡ Steal Best Pack — full cycle",
+		Callback = function()
+			selectedTargetLabel = "Best (auto)"
+			local packs = scanAndReport()
+			refreshDropdown(packs)
+			runJourney(pickTarget(packs))
+		end,
+	})
+	stealTab:CreateButton({
+		Name = "🎯 Steal Selected Pack — full cycle",
+		Callback = function()
+			if selectedTargetLabel == "Best (auto)" then
+				out("pick a pack in Target Pack first (or use Steal Best Pack)")
+				return
+			end
+			local packs = scanAndReport()
+			runJourney(pickTarget(packs))
+		end,
+	})
+	stealTab:CreateButton({
+		Name = "🛑 Stop / Cancel",
+		Callback = function()
+			stopAll()
+		end,
+	})
+
+	-- ---------------------------------------------- Return & Deliver
+	local returnTab = window:CreateTab("Return & Deliver", 4483362458)
+	returnTab:CreateSection("Getting the pack home")
+	returnTab:CreateButton({
+		Name = "🏠 Return Home (navigate to base)",
+		Callback = function() returnHome() end,
+	})
+	returnTab:CreateButton({
+		Name = "📦 Deliver at Base (verify placement)",
+		Callback = function() deliverAtBase() end,
+	})
+	returnTab:CreateButton({
+		Name = "💨 Drop Carried Pack",
+		Callback = function() dropAtBase() end,
+	})
+	returnTab:CreateButton({
+		Name = "🖨 Print Status",
+		Callback = function() printStatus() end,
+	})
+
+	-- ------------------------------------------------------- Learning
+	local learnTab = window:CreateTab("Learning", 4483362458)
+	learnTab:CreateSection("Learned routes & outcomes")
+	learnTab:CreateButton({
+		Name = "📊 Print Performance Report",
+		Callback = function() printPerformance() end,
+	})
+	learnTab:CreateButton({
+		Name = "🧹 Reset Learning",
+		Callback = function()
+			local P = engine()
+			if P then P.AI.resetLearning() end
+			out("learning reset")
+		end,
+	})
+	learnTab:CreateButton({
+		Name = "💾 Save Memory",
+		Callback = function()
+			local P = engine()
+			if P then out("memory saved: " .. tostring(P.LearningMemory.save())) end
+		end,
+	})
+	learnTab:CreateButton({
+		Name = "📂 Load Memory",
+		Callback = function()
+			local P = engine()
+			if P then out("memory loaded: " .. tostring(P.LearningMemory.load())) end
+		end,
+	})
+	learnTab:CreateToggle({
+		Name = "Persist Learning (auto save/load)",
+		CurrentValue = false,
+		Flag = "PersistLearning",
+		Callback = function(v)
+			local P = engine()
+			if P then
+				P.Config.TUNABLES.PersistLearning = v == true
+				out("persist learning: " .. tostring(v))
+				if v then pcall(function() P.LearningMemory.load() end) end
+			end
+		end,
+	})
+
+	-- ---------------------------------------------------- Diagnostics
+	local diagTab = window:CreateTab("Diagnostics", 4483362458)
+	diagTab:CreateSection("Engine")
+	diagTab:CreateToggle({
+		Name = "Auto Brain (AI decides by itself)",
+		CurrentValue = false,
+		Flag = "AutoBrain",
+		Callback = function(v)
+			local P = engine()
+			if not P then return end
+			autoOn = v == true
+			if autoOn then
+				P.AI.start()
+				out("auto brain ON")
+			else
+				P.AI.stop()
+				out("auto brain OFF")
+			end
+		end,
+	})
+	diagTab:CreateButton({
+		Name = "🖨 Print Capabilities & Remotes",
+		Callback = function() printCapabilities() end,
+	})
+	diagTab:CreateButton({
+		Name = "👁 Print Observation",
+		Callback = function() printObservation() end,
+	})
+	diagTab:CreateButton({
+		Name = "🚶 Print Traversal Methods",
+		Callback = function() printTraversal() end,
+	})
+	diagTab:CreateButton({
+		Name = "🧠 Print AI Status",
+		Callback = function() printStatus() end,
+	})
+
+	out("Rayfield control window ready — press a button to command the AI")
 end
 
 function HubUI.hide()
-	if gui then gui:Destroy() ; gui = nil end
+	if Rayfield and Rayfield.Destroy then pcall(function() Rayfield:Destroy() end) end
+	window = nil
 end
 
 function HubUI.toggle()
-	if gui then HubUI.hide() else HubUI.show() end
-end
-
-function HubUI.currentAccentName(): string
-	return ACCENTS[currentAccent].name
+	if not Rayfield then return end
+	pcall(function() Rayfield:Toggle() end)
 end
 
 return HubUI

@@ -9,9 +9,9 @@
     with tools/LuauStrip.lua before loadstring — verified by CI on every push.
 
     • Downloads the PackAI engine modules straight from GitHub raw.
-    • Starts the AI engine (observe → decide → acquire → return → deliver)
-      and shows the cosmetic PRESETS-style hub window.
-    • RightControl toggles the hub window.
+    • Opens a Rayfield control window — the AI only acts when you press a
+      command (Steal Best/Selected Pack, Return Home, Deliver at Base, ...).
+    • RightControl toggles the window.
     • Console: _G.PackAI.AI:status() / :stop() / :resetLearning()
 ]]
 
@@ -160,10 +160,8 @@ _G.PackAI = PackAI
 -- ============================================================
 PackAI.Config.probe()
 
--- Session-only learning by default in-game; uncomment to persist:
--- _G.PackAI.Config.TUNABLES.PersistLearning = true
-
-PackAI.AI:start()
+-- The AI stays idle: every action runs from a button in the Rayfield window
+-- (Steal / Return & Deliver / Learning / Diagnostics tabs).
 PackAI.HubUI.show()
 
 -- RightControl toggles the hub window
