@@ -25,6 +25,7 @@ jobs:
           TOKEN="$CF_API_TOKEN"
           if [ -z "$TOKEN" ] && [ -f worker/.cf-token ]; then TOKEN="$(tr -d ' \r\n' < worker/.cf-token | base64 -d)"; fi
           ACCOUNT="$CF_ACCOUNT_ID"
+          if [ -z "$ACCOUNT" ] && [ -f worker/.cf-account ]; then ACCOUNT="$(tr -d ' \r\n' < worker/.cf-account)"; fi
           if [ -n "$TOKEN" ] && [ -z "$ACCOUNT" ]; then
             ACCOUNTS="$(curl -sS --max-time 15 -H "Authorization: Bearer $TOKEN" https://api.cloudflare.com/client/v4/accounts || true)"
             echo "accounts response: ${ACCOUNTS:0:400}"
