@@ -460,6 +460,23 @@ local function stealPromptOf(model)
 	return found
 end
 
+-- where the prompt actually sits (the part you have to stand next to)
+local function promptAnchor(prompt)
+	if not prompt then return nil end
+	local pos = nil
+	pcall(function()
+		local p = prompt.Parent
+		local depth = 0
+		while p and depth < 3 do
+			if p:IsA("BasePart") then pos = p.Position; break end
+			if p:IsA("Attachment") then pos = p.WorldPosition; break end
+			p = p.Parent
+			depth = depth + 1
+		end
+	end)
+	return pos
+end
+
 local function stageOf(model)
 	local cur = model
 	local depth = 0
@@ -678,11 +695,14 @@ local function validatePack(model, ownPlot)
 	pcall(function() mutation = model:GetAttribute("Mutation") end)
 	pcall(function() weight = tonumber(model:GetAttribute("Weight")) or 0 end)
 	local luck, luckSrc = packLuckOf(model, name)
+	local ppos = promptAnchor(prompt)
 	local entry = {
 		model = model,
 		id = id ~= nil and tostring(id) or name,
 		name = name,
-		position = pos,
+		position = ppos or pos,
+		modelPos = pos,
+		promptPos = ppos,
 		rarity = rarity,
 		rarityRank = RARITY_RANK[tostring(rarity or "")] or 0,
 		mutation = mutation,
@@ -712,6 +732,37 @@ local function scanPacks(deep)
 		local cs = service("CollectionService")
 		for _, tag in ipairs({ "SpawnedPack", "PlacedPack", "Pack", "Stealable" }) do
 			for _, m in ipairs(cs:GetTagged(tag)) do consider(m) end
+		end
+	end)
+	-- plots: every unit placed on a plot carries a steal prompt — that prompt is the real target
+	pcall(function()
+		local plots = workspace:FindFirstChild("Plots")
+		if not plots then return end
+		local n = 0
+		for _, plot in ipairs(plots:GetChildren()) do
+			if not (ownPlot and plot == ownPlot) then
+				local okD, descs = pcall(function() return plot:GetDescendants() end)
+				if okD and descs then
+					for _, d in ipairs(descs) do
+						n = n + 1
+						if n > 40000 then break end
+						if n % 800 == 0 then task.wait() end
+						if d:IsA("ProximityPrompt") then
+							local text = promptText(d)
+							if text:find("steal", 1, true) or text:find("grab", 1, true) or text:find("take", 1, true) then
+								local root = d.Parent
+								local depth = 0
+								while root and depth < 5 do
+									if root:IsA("Model") then break end
+									root = root.Parent
+									depth = depth + 1
+								end
+								if root and root:IsA("Model") then consider(root) end
+							end
+						end
+					end
+				end
+			end
 		end
 	end)
 	local gameF = workspace:FindFirstChild("Game")
@@ -1423,12 +1474,15 @@ local function grabPack(entry)
 	if not prompt or not prompt.Parent then return false, "no prompt" end
 	pcall(function()
 		prompt.Enabled = true
-		prompt.MaxActivationDistance = math.max(tonumber(prompt.MaxActivationDistance) or 10, 14)
+		prompt.MaxActivationDistance = math.max(tonumber(prompt.MaxActivationDistance) or 10, 16)
 		prompt.RequiresLineOfSight = false
+		prompt.HoldDuration = math.min(tonumber(prompt.HoldDuration) or 0, 0.2)
 	end)
+	entry.promptPos = promptAnchor(prompt) or entry.promptPos
 	local t0 = os.clock()
 	local attempts = 0
-	while os.clock() - t0 < 1.6 do
+	local lastWalk = 0
+	while os.clock() - t0 < 3.2 do
 		local ev, why = carryEvidence()
 		state.carry = ev
 		if ev then return true, why end
@@ -1438,17 +1492,28 @@ local function grabPack(entry)
 			if ev2 then return true, why2 end
 			return true, "pack_removed"
 		end
+		-- stay right next to the prompt part (the server checks the distance)
 		local now = os.clock()
+		local anchor = promptAnchor(prompt) or entry.promptPos
+		local hrp = getHRP()
+		local hum = getHum()
+		if anchor and hrp and hum and now >= lastWalk then
+			local dist = Vector3.new(anchor.X - hrp.Position.X, 0, anchor.Z - hrp.Position.Z).Magnitude
+			if dist > 7 then
+				lastWalk = now + 0.35
+				pcall(function() hum:MoveTo(anchor) end)
+			end
+		end
 		if now >= (entry.nextPromptAt or 0) then
 			attempts = attempts + 1
-			entry.nextPromptAt = now + 0.22
+			entry.nextPromptAt = now + 0.24
 			if attempts % 2 == 1 then
 				firePrompt(prompt)
 			else
 				holdPrompt(prompt)
 			end
 		end
-		task.wait(0.1)
+		task.wait(0.08)
 	end
 	return false, "not_confirmed"
 end
@@ -1896,6 +1961,8 @@ local function stealEntry(entry)
 		recordHistory(entry, false, "no steal prompt", 0)
 		return false, "no_prompt"
 	end
+	entry.promptPos = promptAnchor(entry.stealPrompt) or entry.promptPos
+	if entry.promptPos then entry.position = entry.promptPos end
 	setPhase("stealing", "cyan")
 	if state.autoTrain ~= false then
 		local need, needSrc = PACKX.needSpeedFor(entry)
@@ -1917,11 +1984,19 @@ local function stealEntry(entry)
 		end
 	end
 	state.task = "travel to pack"
+	local function promptDist()
+		local hp = promptAnchor(entry.stealPrompt) or entry.promptPos or entry.position
+		local hrp = getHRP()
+		if not (hp and hrp) then return 0 end
+		return Vector3.new(hp.X - hrp.Position.X, 0, hp.Z - hrp.Position.Z).Magnitude
+	end
 	local okT, whyT = travelTo(entry.position, {
-		arrive = 6,
+		arrive = 4,
+		maxTime = 35,
 		stopWhen = function() return entry.model == nil or entry.model.Parent == nil end,
 	})
-	log(("travel to %s: %s"):format(tostring(entry.name), tostring(whyT)), okT and "green" or "amber")
+	log(("travel to %s: %s (%.0f studs from prompt)"):format(
+		tostring(entry.name), tostring(whyT), promptDist()), okT and "green" or "amber")
 	if ui.halt then
 		recordHistory(entry, false, "halted", (os.clock() - tStart) * 1000)
 		return false, "halted"
@@ -1930,7 +2005,18 @@ local function stealEntry(entry)
 		recordHistory(entry, false, "pack gone", (os.clock() - tStart) * 1000)
 		return false, "pack_gone"
 	end
-	if not okT then
+	-- walk right up to the prompt: fireproximityprompt only works inside the activation distance
+	if promptDist() > 9 then
+		state.task = "walk to prompt"
+		local hp = promptAnchor(entry.stealPrompt) or entry.position
+		local okC, whyC = travelTo(hp, { arrive = 2, maxTime = 15 })
+		log(("walk to prompt: %s (%.0f studs)"):format(tostring(whyC), promptDist()), okC and "green" or "amber")
+		if ui.halt then
+			recordHistory(entry, false, "halted", (os.clock() - tStart) * 1000)
+			return false, "halted"
+		end
+	end
+	if not okT and promptDist() > 12 then
 		recordHistory(entry, false, "travel_" .. tostring(whyT), (os.clock() - tStart) * 1000)
 		return false, "travel_" .. tostring(whyT)
 	end
@@ -2043,7 +2129,7 @@ local function runStealCycle()
 		end
 		local tries = 0
 		local lastWhy = "no target"
-		while tries < 2 do
+		while tries < 4 do
 			tries = tries + 1
 			local target = nil
 			local now = os.clock()
