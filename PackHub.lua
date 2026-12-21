@@ -962,6 +962,7 @@ local state = {
 	glideSpeed = 65,
 	glidePause = 0.08,
 	snapBacks = 0,
+	slowModeOff = false,
 	turboOn = false,
 	turboSpeed = 150,
 	turboWalk = 60,
@@ -1274,6 +1275,8 @@ local function travelTo(target, opts)
 					local okStart = pcall(function() tw:Play() end)
 					if okStart then
 						local segStart = os.clock()
+						local lastCheck = segStart
+						local checkPos = hrp.Position
 						while os.clock() - segStart < dur + 0.3 do
 							if aborted() then
 								pcall(function() tw:Cancel() end)
@@ -1288,6 +1291,28 @@ local function travelTo(target, opts)
 								return true, "stopped"
 							end
 							if os.clock() - t0 > maxTime then break end
+							-- mid-glide snap-back watch: if the server pulls us back, learn and restart from there
+							if os.clock() - lastCheck >= 0.12 then
+								lastCheck = os.clock()
+								local cur = getHRP()
+								if cur then
+									local moved = cur.Position - checkPos
+									if unit.Magnitude > 0.05 and moved.Magnitude > 3 and moved:Dot(unit) < -2 then
+										pcall(function() tw:Cancel() end)
+										state.snapBacks = (state.snapBacks or 0) + 1
+										state.turboSpeed = math.max(60, math.floor((tonumber(state.turboSpeed) or 150) * 0.85))
+										state.glideSpeed = math.max(30, math.floor((tonumber(state.glideSpeed) or 65) * 0.9))
+										state.glidePause = math.min(0.25, (tonumber(state.glidePause) or 0.08) + 0.02)
+										move.lastStatus = "snap-back mid-glide → slower"
+										log(("anti-cheat · snapped back mid-glide → glide %d · pause %.2fs"):format(
+											state.turboSpeed, state.glidePause), "amber")
+										curFrom = cur.Position
+										remaining = (goal - curFrom).Magnitude
+										break
+									end
+									checkPos = cur.Position
+								end
+							end
 							local playing = false
 							pcall(function() playing = tw.PlaybackState == Enum.PlaybackState.Playing end)
 							if not playing then break end
@@ -1975,6 +2000,38 @@ PACKX.turbo = function(on)
 		end
 		if not done then return false, "no humanoid" end
 		state.turboLive = true
+		-- game-specific: the HUD "Slow Mode" switch slows everyone; click it off once so speed is legit
+		if not state.slowModeOff then
+			local pg = guiRoot()
+			if pg then
+				local own = ui.gui
+				if not own and ui.root then pcall(function() own = ui.root:FindFirstAncestorWhichIsA("ScreenGui") end) end
+				pcall(function()
+					for _, d in ipairs(pg:GetDescendants()) do
+						if d:IsA("GuiButton") then
+							local skip = false
+							if own then pcall(function() skip = d:IsDescendantOf(own) end) end
+							if not skip then
+								local vis = true
+								pcall(function() vis = d.Visible ~= false end)
+								if vis then
+									local hay = ""
+									pcall(function() hay = tostring(d.Name):lower() end)
+									pcall(function() if type(d.Text) == "string" then hay = hay .. " " .. d.Text:lower() end end)
+									if hay:find("slow", 1, true) and hay:find("mode", 1, true) then
+										if pressButton(d) then
+											state.slowModeOff = true
+											log("slow mode off · game speed unlocked", "green")
+										end
+										break
+									end
+								end
+							end
+						end
+					end
+				end)
+			end
+		end
 		return true, ("WalkSpeed %s (%s)"):format(tostring(want), tostring(state.turboMode))
 	end
 	local ws = state.turboSaved or 16
@@ -3858,7 +3915,8 @@ end
 
 local function autoCanvas(scroll, layout)
 	local function update()
-		scroll.CanvasSize = UDim2.new(0, scroll.AbsoluteSize.X, 0, layout.AbsoluteContentSize.Y)
+		-- + 44 px of extra room at the bottom so the last button scrolls clear of the log bar
+		scroll.CanvasSize = UDim2.new(0, scroll.AbsoluteSize.X, 0, layout.AbsoluteContentSize.Y + 44)
 	end
 	layout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(update)
 	scroll:GetPropertyChangedSignal("AbsoluteSize"):Connect(update)
@@ -4091,8 +4149,8 @@ local function scrollList(parent, name, height)
 		Size = UDim2.fromOffset(BASE_W, height or LIST_H),
 		CanvasSize = UDim2.new(0, 0, 0, 0),
 		ScrollingDirection = Enum.ScrollingDirection.Y,
-		ScrollBarThickness = 3, ScrollBarImageTransparency = 0.4,
-		ScrollBarImageColor3 = COLOR.muted,
+		ScrollBarThickness = 7, ScrollBarImageTransparency = 0.15,
+		ScrollBarImageColor3 = COLOR.cyan,
 		ClipsDescendants = true,
 	})
 	local layout = new("UIListLayout", { Parent = view })
@@ -5103,8 +5161,8 @@ local function buildUI()
 		Size = UDim2.fromOffset(BASE_W, LIST_H - 50),
 		CanvasSize = UDim2.new(0, 0, 0, 0),
 		ScrollingDirection = Enum.ScrollingDirection.Y,
-		ScrollBarThickness = 3, ScrollBarImageTransparency = 0.4,
-		ScrollBarImageColor3 = COLOR.muted,
+		ScrollBarThickness = 7, ScrollBarImageTransparency = 0.15,
+		ScrollBarImageColor3 = COLOR.cyan,
 		ClipsDescendants = true,
 	})
 	ui.invGrid = invGrid
@@ -6285,6 +6343,8 @@ local function buildSheet(root)
 end
 
 local function startAmbient()
+	if ui.ambientOn then return end -- one ambient loop only: no script fights another
+	ui.ambientOn = true
 	ui.tickAt = os.clock()
 	task.spawn(function()
 		while ui.gui ~= nil and ui.gui.Parent ~= nil do
@@ -6421,12 +6481,15 @@ local function startAmbient()
 end
 
 local function startWatchdog()
+	if ui.watchdogOn then return end -- one watchdog only
+	ui.watchdogOn = true
 	task.spawn(function()
 		while ui.gui ~= nil and ui.gui.Parent ~= nil do
 			task.wait(1)
 			if ui.tickAt and os.clock() - ui.tickAt > 2 then
 				state.aiFixes = (state.aiFixes or 0) + 1
 				log("self-fix · AI loop restarted", "amber")
+				ui.ambientOn = false
 				startAmbient()
 			end
 		end
