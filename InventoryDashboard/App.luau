@@ -40,48 +40,65 @@ local function init(ctx: any)
 		self.UnsubscribeStore = nil
 		self.UnsubscribeProvider = nil
 		self.Source = opts.Source or Config.Provider.Kind
+		self.Embedded = opts.Embedded == true
+		self.Parent = opts.Parent
 		self.Notifications = Notifications.new(nil)
 		return self
 	end
 
 	function App:buildUI()
-		local playerGui = nil
-		local lp = Players.LocalPlayer
-		if lp then
-			local ok, pg = pcall(function() return lp:FindFirstChild("PlayerGui") end)
-			if ok then playerGui = pg end
-		end
-		local gui = Components.new("ScreenGui", {
-			Name = "InventoryDashboard",
-			ResetOnSpawn = false,
-			IgnoreGuiInset = true,
-			DisplayOrder = 1000003,
-			Enabled = true,
-		})
-		pcall(function() gui.Parent = playerGui end)
-		if gui.Parent == nil then
-			pcall(function() gui.Parent = ctx.CoreGui end)
-		end
-		ctx.Screen = gui
-		self.Screen = gui
-		self.Cleaner:Add(gui)
+		local window: any
+		if self.Embedded then
+			if not self.Parent then return end
+			window = Components.new("Frame", {
+				Parent = self.Parent, Name = "Window",
+				Size = UDim2.new(1, 0, 1, 0), BackgroundColor3 = Theme.Bg,
+				BorderSizePixel = 0, ClipsDescendants = true, BackgroundTransparency = 0,
+			})
+			self.TopH = 30
+			self.NavH = 36
+			self.Window = window
+			self.Cleaner:Add(function() if window.Parent ~= nil then window:Destroy() end end)
+		else
+			local playerGui = nil
+			local lp = Players.LocalPlayer
+			if lp then
+				local ok, pg = pcall(function() return lp:FindFirstChild("PlayerGui") end)
+				if ok then playerGui = pg end
+			end
+			local gui = Components.new("ScreenGui", {
+				Name = "InventoryDashboard",
+				ResetOnSpawn = false,
+				IgnoreGuiInset = true,
+				DisplayOrder = 1000003,
+				Enabled = true,
+			})
+			pcall(function() gui.Parent = playerGui end)
+			if gui.Parent == nil then
+				pcall(function() gui.Parent = ctx.CoreGui end)
+			end
+			ctx.Screen = gui
+			self.Screen = gui
+			self.Cleaner:Add(gui)
 
-		local width, height = Layout.viewport(gui)
-		local size = Layout.windowSize(gui)
-		local window = Components.new("Frame", {
-			Parent = gui, Name = "Window",
-			AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 0),
-			Size = size, BackgroundColor3 = Theme.Bg, BorderSizePixel = 0,
-			ClipsDescendants = true,
-		})
-		Components.corner(window, 16)
-		Components.stroke(window, Theme.Line, 1)
-		self.Window = window
-		self.Cleaner:Add(function() window:Destroy() end)
+			local size = Layout.windowSize(gui)
+			window = Components.new("Frame", {
+				Parent = gui, Name = "Window",
+				AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 0),
+				Size = size, BackgroundColor3 = Theme.Bg, BorderSizePixel = 0,
+				ClipsDescendants = true,
+			})
+			Components.corner(window, 16)
+			Components.stroke(window, Theme.Line, 1)
+			self.TopH = Config.Window.TopBar
+			self.NavH = Config.Window.BottomNav
+			self.Window = window
+			self.Cleaner:Add(function() window:Destroy() end)
+		end
 
 		local top = Components.new("Frame", {
 			Parent = window, Name = "TopBar",
-			Size = UDim2.new(1, 0, 0, Config.Window.TopBar),
+			Size = UDim2.new(1, 0, 0, self.TopH),
 			BackgroundTransparency = 1,
 		})
 		local logo = Components.new("Frame", {
@@ -108,22 +125,26 @@ local function init(ctx: any)
 			Size = UDim2.fromOffset(30, 26), Text = "×", TextSize = 16,
 			BackgroundTransparency = 1, TextColor3 = Theme.Muted,
 		})
-		closeBtn.Activated:Connect(function() self:setVisible(false) end)
-		self.Bubble = Components.button({
-			Parent = gui, Name = "Bubble", Visible = false,
-			Position = UDim2.fromOffset(8, 8), Size = UDim2.fromOffset(96, 32),
-			Text = "UNITS", BackgroundColor3 = Theme.Panel, TextColor3 = Theme.Cyan,
-		})
-		Components.stroke(self.Bubble, Theme.Cyan, 1)
-		self.Bubble.Activated:Connect(function() self:setVisible(true) end)
-		self.Cleaner:Add(self.Bubble)
+		closeBtn.Activated:Connect(function()
+			if not self.Embedded then self:setVisible(false) end
+		end)
+		if not self.Embedded then
+			self.Bubble = Components.button({
+				Parent = gui, Name = "Bubble", Visible = false,
+				Position = UDim2.fromOffset(8, 8), Size = UDim2.fromOffset(96, 32),
+				Text = "UNITS", BackgroundColor3 = Theme.Panel, TextColor3 = Theme.Cyan,
+			})
+			Components.stroke(self.Bubble, Theme.Cyan, 1)
+			self.Bubble.Activated:Connect(function() self:setVisible(true) end)
+			self.Cleaner:Add(self.Bubble)
+		end
 
 		-- page container + bottom navigation
-		local navHeight = Config.Window.BottomNav
+		local navHeight = self.NavH
 		self.PageHolder = Components.new("Frame", {
 			Parent = window, Name = "PageHolder",
-			Position = UDim2.fromOffset(0, Config.Window.TopBar),
-			Size = UDim2.new(1, 0, 1, -(Config.Window.TopBar + navHeight)),
+			Position = UDim2.fromOffset(0, self.TopH),
+			Size = UDim2.new(1, 0, 1, -(self.TopH + navHeight)),
 			BackgroundTransparency = 1,
 		})
 		local nav = Components.new("Frame", {
@@ -188,10 +209,11 @@ local function init(ctx: any)
 		end
 	end
 
-	function App:setVisible(visible: boolean)
-		if self.Window then self.Window.Visible = visible end
-		if self.Bubble then self.Bubble.Visible = not visible end
-	end
+		function App:setVisible(visible: boolean)
+			if self.Embedded then return end
+			if self.Window then self.Window.Visible = visible end
+			if self.Bubble then self.Bubble.Visible = not visible end
+		end
 
 	function App:showDetails(id: string)
 		if self.Details then self.Details.Show(id) end

@@ -900,6 +900,7 @@ local state = {
 	lastSnapText = "-",
 	testText = "not run",
 	stealOn = false,
+	stealAbort = false,
 	sellOn = false,
 	claimOn = false,
 	tapOn = false,
@@ -1168,6 +1169,12 @@ local function travelTo(target, opts)
 	local last = nil
 	local sideUntil = 0
 	local sideDir = 1
+	local nextRay = 0
+	local rayParams = nil
+	pcall(function()
+		rayParams = RaycastParams.new()
+		rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	end)
 	move.lastStatus = "travel"
 	local function stopMove()
 		local r, h = getHRP(), getHum()
@@ -1176,7 +1183,7 @@ local function travelTo(target, opts)
 	while os.clock() - t0 < maxTime do
 		local r, h = getHRP(), getHum()
 		if not (r and h) then move.lastStatus = "no character"; return false, "no_character" end
-		if ui.halt then stopMove(); move.lastStatus = "halted"; return true, "halted" end
+		if ui.halt or state.stealAbort then stopMove(); move.lastStatus = "halted"; return false, "halted" end
 		if stopWhen and stopWhen() then stopMove(); move.lastStatus = "stopped"; return true, "stopped" end
 		if (tonumber(h.Health) or 0) <= 0 then move.lastStatus = "dead"; return false, "dead" end
 		local dist = flatDist(r.Position, target)
@@ -1192,29 +1199,49 @@ local function travelTo(target, opts)
 			task.wait(0.1)
 			return false, "fell"
 		end
-		-- game's own movement only: Humanoid:MoveTo, no CFrame / no velocity / no WalkSpeed writes
+		-- game's own movement only: Humanoid:MoveTo at the player's own speed.
+		-- the ray only looks ahead for anything in the way (it never writes to the body)
+		local flat = Vector3.new(target.X - r.Position.X, 0, target.Z - r.Position.Z)
 		local goal = target
-		if os.clock() < sideUntil then
-			local flat = Vector3.new(target.X - r.Position.X, 0, target.Z - r.Position.Z)
-			if flat.Magnitude > 0.1 then
-				local dir = flat.Unit
-				goal = r.Position + Vector3.new(-dir.Z, 0, dir.X) * sideDir * 14 + dir * 4
+		local now = os.clock()
+		if flat.Magnitude > 0.1 then
+			local dir = flat.Unit
+			if now >= nextRay then
+				nextRay = now + 0.12
+				pcall(function()
+					if rayParams then
+						rayParams.FilterDescendantsInstances = { r.Parent }
+						local hit = workspace:Raycast(r.Position + Vector3.new(0, 2, 0), dir * 7, rayParams)
+						if hit and hit.Instance and now >= sideUntil then
+							sideDir = -sideDir
+							sideUntil = now + 0.6
+							move.lastStatus = "obstacle " .. tostring(hit.Instance.Name)
+							pcall(function()
+								h.Jump = true
+								h:ChangeState(Enum.HumanoidStateType.Jumping)
+							end)
+						end
+					end
+				end)
+			end
+			if now < sideUntil then
+				goal = r.Position + Vector3.new(-dir.Z, 0, dir.X) * sideDir * 10 + dir * 5
 			end
 		end
 		pcall(function() h:MoveTo(goal) end)
 		if not last then last = r.Position; blockedAt = os.clock() end
-		task.wait(0.1)
+		task.wait(0.08)
 		local r2 = getHRP()
 		if r2 then
-			if (r2.Position - last).Magnitude >= 1.2 then
+			if (r2.Position - last).Magnitude >= 0.6 then
 				last = r2.Position
 				blockedAt = os.clock()
 				move.hops = move.hops + 1
 				move.clean = move.clean + 1
-			elseif os.clock() - blockedAt > 1.0 and os.clock() >= sideUntil then
+			elseif os.clock() - blockedAt > 0.8 and os.clock() >= sideUntil then
 				blockedAt = os.clock()
 				sideDir = -sideDir
-				sideUntil = os.clock() + 0.7
+				sideUntil = os.clock() + 0.6
 				pcall(function()
 					h.Jump = true
 					h:ChangeState(Enum.HumanoidStateType.Jumping)
@@ -1483,6 +1510,7 @@ local function grabPack(entry)
 	local attempts = 0
 	local lastWalk = 0
 	while os.clock() - t0 < 3.2 do
+		if ui.halt or state.stealAbort then return false, "off" end
 		local ev, why = carryEvidence()
 		state.carry = ev
 		if ev then return true, why end
@@ -1822,7 +1850,7 @@ PACKX.train = function(need)
 		arrive = 4, maxTime = 25,
 		stopWhen = function() return ui.halt == true end,
 	})
-	if ui.halt then return false, "halted" end
+	if ui.halt or state.stealAbort then return false, "halted" end
 	if not okT then return false, "travel_" .. tostring(whyT) end
 	local ok2, how2 = PACKX.train2x()
 	log("2x train · " .. tostring(how2), ok2 and "green" or "amber")
@@ -1830,7 +1858,7 @@ PACKX.train = function(need)
 	local t0 = os.clock()
 	local nextTap, nextHold, nextBoost = 0, 0, os.clock() + 6
 	while os.clock() - t0 < 45 do
-		if ui.halt then return false, "halted" end
+		if ui.halt or state.stealAbort then return false, "halted" end
 		local speed = PACKX.speedNow()
 		if need > 0 and speed >= need then
 			return true, ("speed %s ≥ %s"):format(fmt(speed), fmt(need))
@@ -1976,7 +2004,7 @@ local function stealEntry(entry)
 			local okTr, whyTr = PACKX.train(need)
 			state.trainText = "treadmill · " .. tostring(whyTr)
 			log("treadmill · " .. tostring(whyTr), okTr and "green" or "amber")
-			if ui.halt then
+			if ui.halt or state.stealAbort then
 				recordHistory(entry, false, "halted", (os.clock() - tStart) * 1000)
 				return false, "halted"
 			end
@@ -1997,7 +2025,7 @@ local function stealEntry(entry)
 	})
 	log(("travel to %s: %s (%.0f studs from prompt)"):format(
 		tostring(entry.name), tostring(whyT), promptDist()), okT and "green" or "amber")
-	if ui.halt then
+	if ui.halt or state.stealAbort then
 		recordHistory(entry, false, "halted", (os.clock() - tStart) * 1000)
 		return false, "halted"
 	end
@@ -2011,7 +2039,7 @@ local function stealEntry(entry)
 		local hp = promptAnchor(entry.stealPrompt) or entry.position
 		local okC, whyC = travelTo(hp, { arrive = 2, maxTime = 15 })
 		log(("walk to prompt: %s (%.0f studs)"):format(tostring(whyC), promptDist()), okC and "green" or "amber")
-		if ui.halt then
+		if ui.halt or state.stealAbort then
 			recordHistory(entry, false, "halted", (os.clock() - tStart) * 1000)
 			return false, "halted"
 		end
@@ -2030,7 +2058,7 @@ local function stealEntry(entry)
 	state.counts.steals = state.counts.steals + 1
 	setPhase("carrying", "cyan")
 	state.task = "travel home"
-	if ui.halt then
+	if ui.halt or state.stealAbort then
 		recordHistory(entry, true, "stolen · halted", (os.clock() - tStart) * 1000)
 		setPhase("idle", "green")
 		return true, "stolen"
@@ -2048,7 +2076,7 @@ local function stealEntry(entry)
 		stopWhen = function() return not carryEvidence() end,
 	})
 	log(("travel home: %s"):format(tostring(whyH)), okH and "green" or "amber")
-	if ui.halt then
+	if ui.halt or state.stealAbort then
 		recordHistory(entry, true, "halted home", (os.clock() - tStart) * 1000)
 		setPhase("idle", "green")
 		return true, "halted"
@@ -2094,6 +2122,7 @@ local function runStealCycle()
 	if state.busy then return false, "busy" end
 	state.busy = true
 	ui.halt = false
+	state.stealAbort = false
 	local ok, err = pcall(function()
 		setPhase("scanning", "cyan")
 		state.task = "stream zones + scan packs"
@@ -2130,6 +2159,10 @@ local function runStealCycle()
 		local tries = 0
 		local lastWhy = "no target"
 		while tries < 4 do
+			if state.stealAbort or ui.halt then
+				lastWhy = "halted"
+				break
+			end
 			tries = tries + 1
 			local target = nil
 			local now = os.clock()
@@ -3354,6 +3387,51 @@ INVX.collectCards = function()
 	return cards
 end
 
+-- mount the InventoryDashboard package inside the INV tab (falls back to the built-in list)
+INVX.mountDashboard = function()
+	if ui.collectionApp then return true end
+	if ui.collectionLoading then return false end
+	if not ui.invView then return false end
+	ui.collectionLoading = true
+	local host = new("Frame", {
+		Parent = ui.invView, Name = "CollectionHost",
+		Position = UDim2.fromOffset(0, 0),
+		Size = UDim2.new(1, 0, 1, 0),
+		BackgroundTransparency = 1, BorderSizePixel = 0,
+		ClipsDescendants = true,
+	})
+	host.ZIndex = 5
+	for _, child in ipairs(ui.invView:GetChildren()) do
+		if child ~= host and child:IsA("GuiObject") then child.Visible = false end
+	end
+	local base = string.match(LOADER_URL, "^(.*/)") or ""
+	local ok, err = pcall(function()
+		local src = nil
+		local okG, body = pcall(function() return game:HttpGet(base .. "InventoryDashboard/embed.luau") end)
+		if okG and type(body) == "string" and #body > 0 then src = body end
+		if not src then error("embed.luau download failed") end
+		local chunk, cerr = loadstring(src, "InventoryDashboard/embed.luau")
+		if chunk == nil then error("compile error: " .. tostring(cerr)) end
+		local mount = chunk()
+		if type(mount) ~= "function" then error("embed did not return a mount function") end
+		local app = mount(host)
+		if type(app) ~= "table" then error("dashboard did not start") end
+		ui.collectionApp = app
+	end)
+	ui.collectionLoading = false
+	if not ok then
+		ui.collectionApp = nil
+		pcall(function() host:Destroy() end)
+		for _, child in ipairs(ui.invView:GetChildren()) do
+			if child:IsA("GuiObject") and child.Name ~= "InvEmpty" then child.Visible = true end
+		end
+		log("collection dashboard · " .. tostring(err) .. " · built-in list shown", "amber")
+		return false
+	end
+	log("collection dashboard mounted in the INV tab", "green")
+	return true
+end
+
 INVX.scanInventoryAll = function(maxDetail)
 	state.invText = "scanning…"
 	if INVX.invHead then INVX.invHead() end
@@ -3809,6 +3887,8 @@ local stealDefs = {
 		get = function() return state.stealOn end,
 		set = function(v)
 			state.stealOn = v
+			if not v then state.stealAbort = true end
+			if v then state.stealAbort = false; ui.halt = false end
 			log(v and "auto steal ON" or "auto steal OFF", v and "green" or "muted")
 		end,
 	},
@@ -3984,6 +4064,7 @@ local function buildStealView(parent, order)
 	stroke(stopBtn, COLOR.line, 1)
 	stopBtn.Activated:Connect(function()
 		ui.halt = true
+		state.stealAbort = true
 		for _, def in ipairs(stealDefs) do
 			if def.get() then def.set(false) end
 		end
@@ -5828,7 +5909,10 @@ end
 tabRenderers.packs = function() refreshPackList() end
 tabRenderers.inv = function()
 	ui.invAutoAt = 0
-	refreshInv()
+	if ui.collectionApp then return end
+	if not INVX.mountDashboard() then
+		refreshInv()
+	end
 end
 tabRenderers.rank = function()
 	ui.invAutoAt = 0
@@ -5991,7 +6075,7 @@ local function startAmbient()
 					if refreshDash then refreshDash() end
 				end)
 			end
-			if state.autoScan ~= false then
+			if not ui.collectionApp and state.autoScan ~= false then
 				if now >= (ui.invAutoAt or 0) then
 					ui.invAutoAt = now + 2
 					if not ui.invScanning then
