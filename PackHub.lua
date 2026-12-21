@@ -61,6 +61,8 @@ local LOG_H = 24
 local HEAD_H = 28
 local CARD_W = 400
 local ARGS_FILE = "pack_hub_args.txt"
+local FLAGS_FILE = "pack_hub_flags.txt"
+local LOADER_URL = "https://raw.githubusercontent.com/kendrickfesser-eng/PackSteal-AI-Engine/main/ScriptHub.lua"
 local GENV_KEY = "PACK"
 
 local HOST = nil
@@ -844,6 +846,33 @@ local state = {
 	nextTapAt = 0,
 	nextClaimAt = 0,
 	nextRebirthAt = 0,
+	antiAfk = true,
+	autoLoad = false,
+	autoEquip = false,
+	antiAfkAt = 0,
+	antiAfkTicks = 0,
+	history = {},
+	wave = nil,
+	waveMax = 0,
+	waveText = "-",
+	wavesDone = 0,
+	dungeonsDone = 0,
+	pity = nil,
+	hits = 0,
+	lastHitText = nil,
+	drops = {},
+	dropSeen = {},
+	dropCount = 0,
+	rarestDrop = nil,
+	units = 0,
+	enemies = 0,
+	zone = "-",
+	rewardVisible = false,
+	equipText = "-",
+	equipAt = 0,
+	lastEquipKey = nil,
+	flagsLoaded = false,
+	blacklist = {},
 }
 
 local ui = { tab = "steal" }
@@ -877,6 +906,7 @@ end
 
 local refreshDash, refreshStealRows, refreshPackList, refreshMoveRows
 local refreshRoute, refreshAmbient
+local pressButton
 
 local function putError(text)
 	state.lastError = tostring(text or "")
@@ -1307,27 +1337,75 @@ local function firePrompt(prompt)
 	return true
 end
 
+local function carryEvidence()
+	local c, why = isCarrying()
+	if c then return true, why end
+	local ok, char = pcall(function() return LP and LP.Character end)
+	if ok and char then
+		local okC, kids = pcall(function() return char:GetChildren() end)
+		if okC and kids then
+			for _, ch in ipairs(kids) do
+				local okA, id = pcall(function() return ch:GetAttribute("PackId") end)
+				if okA and id ~= nil then return true, "char:" .. tostring(ch.Name) end
+				local ln = ""
+				pcall(function() ln = tostring(ch.Name):lower() end)
+				if ln:find("pack", 1, true) or ln:find("unit", 1, true) then
+					return true, "char:" .. tostring(ch.Name)
+				end
+			end
+		end
+	end
+	return false, "none"
+end
+
+local function holdPrompt(prompt)
+	if not prompt or not prompt.Parent then return false end
+	local hold = 0
+	pcall(function() hold = tonumber(prompt.HoldDuration) or 0 end)
+	local okB = pcall(function() prompt:InputHoldBegin() end)
+	if not okB then return false end
+	task.wait(math.max(hold, 0.15) + 0.12)
+	pcall(function() prompt:InputHoldEnd() end)
+	return true
+end
+
 local function grabPack(entry)
 	local model = entry and entry.model
 	if not model or not model.Parent then return false, "gone" end
-	local prompt = entry.stealPrompt or stealPromptOf(model)
-	entry.stealPrompt = prompt
-	if prompt then firePrompt(prompt) end
+	local prompt = entry.stealPrompt
+	if not (prompt and prompt.Parent) then
+		prompt = stealPromptOf(model)
+		entry.stealPrompt = prompt
+	end
+	if not prompt or not prompt.Parent then return false, "no prompt" end
+	pcall(function()
+		prompt.Enabled = true
+		prompt.MaxActivationDistance = math.max(tonumber(prompt.MaxActivationDistance) or 10, 14)
+		prompt.RequiresLineOfSight = false
+	end)
 	local t0 = os.clock()
-	local tries = 0
-	while os.clock() - t0 < 2.5 do
-		local carrying, why = isCarrying()
-		state.carry = carrying
-		if carrying then return true, why end
-		if not model.Parent then
-			task.wait(0.1)
-			local c2, why2 = isCarrying()
-			if c2 then return true, why2 end
+	local attempts = 0
+	while os.clock() - t0 < 3.2 do
+		local ev, why = carryEvidence()
+		state.carry = ev
+		if ev then return true, why end
+		if model.Parent == nil then
+			task.wait(0.08)
+			local ev2, why2 = carryEvidence()
+			if ev2 then return true, why2 end
 			return true, "pack_removed"
 		end
-		tries = tries + 1
-		if (tries == 3 or tries == 6) and prompt and prompt.Parent then firePrompt(prompt) end
-		task.wait(0.12)
+		local now = os.clock()
+		if now >= (entry.nextPromptAt or 0) then
+			attempts = attempts + 1
+			entry.nextPromptAt = now + 0.45
+			if attempts % 2 == 1 then
+				firePrompt(prompt)
+			else
+				holdPrompt(prompt)
+			end
+		end
+		task.wait(0.1)
 	end
 	return false, "not_confirmed"
 end
@@ -1364,7 +1442,11 @@ local function deliverPack(entry, base)
 		end
 	end
 	local remote = findRemote("Packs.PlaceOwned")
+	if not remote then remote = findRemote("Packs.PlacePack") end
 	if not remote then remote = findRemote("Packs.Place") end
+	if not remote then remote = findRemote("Packs.PlaceUnit") end
+	if not remote then remote = findRemote("Packs.Deliver") end
+	local remoteErr = nil
 	if remote then
 		local payload = { Position = slotPos, PackId = entry and entry.id }
 		local ok = pcall(function()
@@ -1376,30 +1458,36 @@ local function deliverPack(entry, base)
 		end)
 		if ok then
 			local t0 = os.clock()
-			while os.clock() - t0 < 2.5 do
-				local carrying = isCarrying()
+			while os.clock() - t0 < 2.0 do
+				local carrying = carryEvidence()
 				state.carry = carrying
 				if not carrying then return true, "placed_remote" end
 				task.wait(0.12)
 			end
-			return false, "remote_not_confirmed"
+			remoteErr = "remote_not_confirmed"
+		else
+			remoteErr = "remote_error"
 		end
 	end
 	local prompt = placePromptNear(slotPos)
 	if prompt then
 		firePrompt(prompt)
 		local t0 = os.clock()
-		while os.clock() - t0 < 2.5 do
-			local carrying = isCarrying()
+		while os.clock() - t0 < 2.0 do
+			local carrying = carryEvidence()
 			state.carry = carrying
 			if not carrying then return true, "placed_prompt" end
 			task.wait(0.12)
 		end
+		return false, "prompt_not_confirmed"
 	end
-	return false, "no_place_path"
+	return false, remoteErr or "no_place_path"
 end
 
 local function pickBest(entries)
+	for _, e in ipairs(entries or {}) do
+		if e.model and e.model.Parent and e.stealPrompt then return e end
+	end
 	for _, e in ipairs(entries or {}) do
 		if e.model and e.model.Parent then return e end
 	end
@@ -1408,9 +1496,17 @@ end
 
 local function stealEntry(entry)
 	if not entry or not entry.model or not entry.model.Parent then return false, "no_pack" end
+	local tStart = os.clock()
 	state.target = entry
 	state.targetText = ("%s · luck %s · %s"):format(
 		tostring(entry.name), tostring(entry.luck), entry.stage and tostring(entry.stage) or "?")
+	if not (entry.stealPrompt and entry.stealPrompt.Parent) then
+		entry.stealPrompt = stealPromptOf(entry.model)
+	end
+	if not entry.stealPrompt then
+		recordHistory(entry, false, "no steal prompt", 0)
+		return false, "no_prompt"
+	end
 	setPhase("stealing", "cyan")
 	state.task = "travel to pack"
 	local okT, whyT = travelTo(entry.position, {
@@ -1418,39 +1514,60 @@ local function stealEntry(entry)
 		stopWhen = function() return entry.model == nil or entry.model.Parent == nil end,
 	})
 	log(("travel to %s: %s"):format(tostring(entry.name), tostring(whyT)), okT and "green" or "amber")
-	if not okT and entry.model and entry.model.Parent then
+	if not (entry.model and entry.model.Parent) then
+		recordHistory(entry, false, "pack gone", (os.clock() - tStart) * 1000)
+		return false, "pack_gone"
+	end
+	if not okT then
+		recordHistory(entry, false, "travel_" .. tostring(whyT), (os.clock() - tStart) * 1000)
 		return false, "travel_" .. tostring(whyT)
 	end
-	if not (entry.model and entry.model.Parent) then return false, "pack_gone" end
 	state.task = "steal prompt"
 	local okG, whyG = grabPack(entry)
 	log(("grab %s: %s"):format(tostring(entry.name), tostring(whyG)), okG and "green" or "amber")
-	if not okG then return false, "grab_" .. tostring(whyG) end
+	if not okG then
+		recordHistory(entry, false, "grab_" .. tostring(whyG), (os.clock() - tStart) * 1000)
+		return false, "grab_" .. tostring(whyG)
+	end
 	state.counts.steals = state.counts.steals + 1
 	setPhase("carrying", "cyan")
 	state.task = "travel home"
 	local base = ownBase(true)
-	if not base or not base.position then return false, "no_base" end
+	if not base or not base.position then
+		recordHistory(entry, true, "stolen · no base", (os.clock() - tStart) * 1000)
+		log("stolen · no base / spawn found — placed skipped", "amber")
+		setPhase("idle", "green")
+		return true, "stolen"
+	end
 	state.baseText = ("%s · %s"):format(tostring(base.name), tostring(base.strategy))
 	local okH, whyH = travelTo(base.position, {
 		arrive = 8,
-		stopWhen = function() return not isCarrying() end,
+		stopWhen = function() return not carryEvidence() end,
 	})
 	log(("travel home: %s"):format(tostring(whyH)), okH and "green" or "amber")
-	if not isCarrying() then
+	if not carryEvidence() then
 		if okH then
 			state.counts.placed = state.counts.placed + 1
+			recordHistory(entry, true, "placed_early", (os.clock() - tStart) * 1000)
 			return true, "placed_early"
 		end
+		recordHistory(entry, false, "carry_lost", (os.clock() - tStart) * 1000)
 		return false, "carry_lost"
 	end
-	if not okH then return false, "return_" .. tostring(whyH) end
+	if not okH then
+		recordHistory(entry, false, "return_" .. tostring(whyH), (os.clock() - tStart) * 1000)
+		return false, "return_" .. tostring(whyH)
+	end
 	state.task = "place at base"
 	setPhase("placing", "cyan")
 	local okP, whyP = deliverPack(entry, base)
 	log(("place: %s"):format(tostring(whyP)), okP and "green" or "amber")
-	if not okP then return false, whyP end
+	if not okP then
+		recordHistory(entry, false, tostring(whyP), (os.clock() - tStart) * 1000)
+		return false, whyP
+	end
 	state.counts.placed = state.counts.placed + 1
+	recordHistory(entry, true, tostring(whyP), (os.clock() - tStart) * 1000)
 	if state.sellOn then
 		local okS, whyS = sellHeldNow()
 		if okS then
@@ -1473,7 +1590,25 @@ local function runStealCycle()
 		state.task = "stream zones + scan packs"
 		local streamed = streamAllZones()
 		local entries = scanPacks(false)
-		if #entries == 0 then entries = scanPacks(true) end
+		local anyPrompt = false
+		for _, e in ipairs(entries) do
+			if e.stealPrompt then anyPrompt = true; break end
+		end
+		if #entries == 0 or not anyPrompt then
+			local extra = scanPacks(true)
+			local seen = {}
+			for _, e in ipairs(entries) do seen[e.model] = true end
+			for _, e in ipairs(extra) do
+				if not seen[e.model] then
+					entries[#entries + 1] = e
+					seen[e.model] = true
+				end
+			end
+			table.sort(entries, function(a, b)
+				if a.score ~= b.score then return a.score > b.score end
+				return (a.distance or 99999) < (b.distance or 99999)
+			end)
+		end
 		state.packs = entries
 		state.scannedAt = os.clock()
 		state.zones = streamed
@@ -1483,7 +1618,24 @@ local function runStealCycle()
 			log("no packs found — streaming may hide them; try SCAN ALL", "amber")
 			return
 		end
-		local target = pickBest(entries)
+		local target = nil
+		local now = os.clock()
+		for _, e in ipairs(entries) do
+			if e.model and e.model.Parent and e.stealPrompt
+				and (not state.blacklist[e.model] or state.blacklist[e.model] < now) then
+				target = e
+				break
+			end
+		end
+		if not target then
+			for _, e in ipairs(entries) do
+				if e.model and e.model.Parent
+					and (not state.blacklist[e.model] or state.blacklist[e.model] < now) then
+					target = e
+					break
+				end
+			end
+		end
 		if not target then
 			state.lastResult = "no target"
 			return
@@ -1495,6 +1647,7 @@ local function runStealCycle()
 			log("cycle done · " .. tostring(whyS), "green")
 			setPhase("idle", "green")
 		else
+			state.blacklist[target.model] = os.clock() + 8
 			putError("cycle failed · " .. tostring(whyS))
 			setPhase("idle", "amber")
 		end
@@ -1508,6 +1661,508 @@ local function runStealCycle()
 	return ok, err
 end
 
+-- ============================================================
+-- 6b. FLAGS · HISTORY · ANTI-AFK · INVENTORY · DUNGEON DASH
+-- ============================================================
+local function saveFlags()
+	if type(writefile) ~= "function" then return end
+	local flags = {
+		steal = state.stealOn, sell = state.sellOn, claim = state.claimOn, tap = state.tapOn,
+		equip = state.equipOn, rebirth = state.rebirthOn, antiAfk = state.antiAfk,
+		autoLoad = state.autoLoad, autoEquip = state.autoEquip,
+	}
+	local ok, enc = pcall(function() return service("HttpService"):JSONEncode(flags) end)
+	if ok and type(enc) == "string" then pcall(writefile, FLAGS_FILE, enc) end
+end
+
+local function queueAutoLoad()
+	local q = getFn("queue_on_teleport")
+	if not q then return false end
+	local code = "loadstring(game:HttpGet(\"" .. LOADER_URL .. "\"))()"
+	local ok = pcall(q, code)
+	return ok
+end
+
+local function loadFlags()
+	if state.flagsLoaded then return end
+	state.flagsLoaded = true
+	if type(readfile) ~= "function" then return end
+	local okR, raw = pcall(readfile, FLAGS_FILE)
+	if not okR or type(raw) ~= "string" or raw == "" then return end
+	local ok, dec = pcall(function() return service("HttpService"):JSONDecode(raw) end)
+	if not ok or type(dec) ~= "table" then return end
+	state.autoLoad = dec.autoLoad == true
+	if dec.antiAfk == false then state.antiAfk = false end
+	if state.autoLoad then
+		state.stealOn = dec.steal == true
+		state.sellOn = dec.sell == true
+		state.claimOn = dec.claim == true
+		state.tapOn = dec.tap == true
+		state.equipOn = dec.equip == true
+		state.rebirthOn = dec.rebirth == true
+		state.autoEquip = dec.autoEquip == true
+	end
+end
+
+local function recordHistory(entry, ok, why, ms)
+	local h = state.history
+	h[#h + 1] = {
+		t = os.date("%H:%M:%S"),
+		name = entry and tostring(entry.name) or "-",
+		luck = entry and tostring(entry.luck) or "-",
+		stage = entry and (entry.stage and tostring(entry.stage) or "?") or "-",
+		ok = ok == true,
+		why = tostring(why or "?"),
+		ms = ms or 0,
+	}
+	while #h > 60 do table.remove(h, 1) end
+	if refreshDash then refreshDash() end
+end
+
+local function historyText()
+	local h = state.history
+	if #h == 0 then return "no steals yet" end
+	local okN = 0
+	for _, e in ipairs(h) do
+		if e.ok then okN = okN + 1 end
+	end
+	local last = h[#h]
+	return ("%d ok / %d · %s %s %s"):format(okN, #h, last.t, last.ok and "OK" or "FAIL", clip(last.name, 16))
+end
+
+local function historyReport()
+	local lines = {}
+	local h = state.history
+	if #h == 0 then return { "  (empty)" } end
+	for i = math.max(1, #h - 14), #h do
+		local e = h[i]
+		lines[#lines + 1] = ("  %s %s %-24s luck %-6s stage %-6s %s"):format(
+			e.t, e.ok and "OK  " or "FAIL", clip(e.name, 24), tostring(e.luck), tostring(e.stage), clip(e.why, 24))
+	end
+	return lines
+end
+
+local function antiAfkTick(now)
+	if not state.antiAfk or now < state.antiAfkAt then return end
+	state.antiAfkAt = now + 45
+	state.antiAfkTicks = state.antiAfkTicks + 1
+	local sent = false
+	local vim = nil
+	pcall(function() vim = service("VirtualInputManager") end)
+	if vim then
+		pcall(function() vim:SendKeyEvent(true, Enum.KeyCode.Space, false, game) end)
+		pcall(function() vim:SendKeyEvent(false, Enum.KeyCode.Space, false, game) end)
+		sent = true
+	end
+	if not sent then
+		local vu = nil
+		pcall(function() vu = service("VirtualUser") end)
+		if vu then
+			pcall(function()
+				vu:CaptureController()
+				vu:ClickButton1(Vector2.new(0, 0), Enum.UserInputType.MouseButton1)
+			end)
+			sent = true
+		end
+	end
+	if not sent then
+		local kp = getFn("keypress") or getFn("keytap")
+		if kp then
+			pcall(kp, Enum.KeyCode.Space)
+			sent = true
+		end
+	end
+	if state.antiAfkTicks == 1 then
+		log(sent and "anti-AFK armed · every 45s" or "anti-AFK · no input API found", sent and "cyan" or "amber")
+	end
+end
+
+local RARITY_WORDS = {
+	"absolute", "divinity", "divine", "godlike", "immortal", "mythical",
+	"supreme", "exclusive", "legendary", "epic", "rare", "uncommon", "common",
+}
+
+local function rarityRankOf(text)
+	local lower = tostring(text or ""):lower()
+	for i, word in ipairs(RARITY_WORDS) do
+		if lower:find(word, 1, true) then return #RARITY_WORDS - i + 1, word end
+	end
+	return 0, nil
+end
+
+local function recordDrop(name, source)
+	local clean = tostring(name or "drop")
+	if clean == "" then clean = "drop" end
+	local key = clean:lower()
+	for _, d in ipairs(state.drops) do
+		if d.key == key then
+			d.count = d.count + 1
+			return
+		end
+	end
+	local rank, word = rarityRankOf(clean)
+	local d = {
+		key = key, name = clip(clean, 42), count = 1,
+		t = os.date("%H:%M:%S"), rank = rank, rarity = word or "", source = source or "drop",
+	}
+	state.drops[#state.drops + 1] = d
+	while #state.drops > 60 do table.remove(state.drops, 1) end
+	state.dropCount = state.dropCount + 1
+	if not state.rarestDrop or rank > (state.rarestDrop.rank or 0) then
+		state.rarestDrop = d
+	end
+	log(("drop · %s%s"):format(clip(clean, 36), word and (" · " .. word) or ""), "cyan")
+end
+
+local function refreshDungeonRefs()
+	local refs = { waves = {}, pity = {}, reward = nil, rewardsList = nil, damage = nil }
+	ui.dungeonRefs = refs
+	local pg = guiRoot()
+	if not pg then return refs end
+	pcall(function()
+		for _, d in ipairs(pg:GetDescendants()) do
+			local okT, isT = pcall(function() return d:IsA("TextLabel") end)
+			if okT and isT then
+				local okV, t = pcall(function() return tostring(d.Text or "") end)
+				if okV and t ~= "" then
+					local lower = t:lower()
+					if lower:find("wave", 1, true) or lower:find("boss incoming", 1, true) or lower:find("skipped", 1, true) then
+						local okVis, vis = pcall(function() return d.Visible end)
+						if okVis and vis ~= false then refs.waves[#refs.waves + 1] = d end
+					end
+					if lower:find("pity", 1, true) or lower:find("absolute", 1, true) then
+						refs.pity[#refs.pity + 1] = d
+					end
+				end
+			end
+		end
+	end)
+	pcall(function()
+		local hud = pg:FindFirstChild("DungeonHud")
+		if hud then
+			local defeat = hud:FindFirstChild("Defeat")
+			if defeat then
+				local panel = defeat:FindFirstChild("RewardsPanel")
+				if panel then
+					refs.reward = panel
+					local list = panel:FindFirstChild("Rewards")
+					if list then refs.rewardsList = list end
+				end
+			end
+		end
+		local notes = pg:FindFirstChild("Notifications")
+		if notes then
+			local combo = notes:FindFirstChild("Combo")
+			if combo then refs.damage = combo:FindFirstChild("Damage") end
+		end
+	end)
+	return refs
+end
+
+local function scanDropsUI()
+	local refs = ui.dungeonRefs or refreshDungeonRefs()
+	local list = refs and refs.rewardsList
+	if not list then
+		state.rewardVisible = false
+		return
+	end
+	local visible = false
+	pcall(function()
+		visible = refs.reward ~= nil and refs.reward.Visible ~= false
+	end)
+	if not visible then
+		state.rewardVisible = false
+		return
+	end
+	if not state.rewardVisible then
+		state.rewardVisible = true
+		state.dungeonsDone = state.dungeonsDone + 1
+		log(("dungeon rewards · #%d"):format(state.dungeonsDone), "green")
+	end
+	pcall(function()
+		for _, child in ipairs(list:GetChildren()) do
+			local okG, isGui = pcall(function() return child:IsA("GuiObject") end)
+			if okG and isGui then
+				local parts = {}
+				pcall(function()
+					if child:IsA("TextButton") or child:IsA("ImageButton") then
+						if type(child.Text) == "string" and child.Text ~= "" then parts[#parts + 1] = child.Text end
+					end
+				end)
+				pcall(function()
+					for _, d in ipairs(child:GetDescendants()) do
+						if d:IsA("TextLabel") and type(d.Text) == "string" and d.Text ~= "" then
+							parts[#parts + 1] = d.Text
+						end
+					end
+				end)
+				local nm = "?"
+				pcall(function() nm = tostring(child.Name) end)
+				local text = table.concat(parts, " ")
+				if text == "" then text = nm end
+				local key = text:lower()
+				if not state.dropSeen[key] then
+					state.dropSeen[key] = true
+					recordDrop(clip(text, 42), "rewards ui")
+				end
+			end
+		end
+	end)
+end
+
+local function readDungeonState(now)
+	local refs = ui.dungeonRefs
+	if not refs or now >= (ui.dungeonRefsAt or 0) then
+		ui.dungeonRefsAt = now + 2.5
+		refs = refreshDungeonRefs()
+	end
+	local waveNum, waveText = nil, nil
+	for _, lab in ipairs(refs.waves or {}) do
+		local ok, t = pcall(function() return tostring(lab.Text or "") end)
+		if ok and t ~= "" then
+			local n = t:match("[Ww][Aa][Vv][Ee]%s*(%d+)")
+			if n then
+				local num = tonumber(n)
+				if num and (not waveNum or num > waveNum) then
+					waveNum = num
+					waveText = t
+				end
+			end
+			local up = t:upper()
+			if up:find("BOSS", 1, true) or up:find("SKIP", 1, true) then
+				if waveText == nil then waveText = t end
+			end
+		end
+	end
+	if waveNum then
+		if state.wave and waveNum ~= state.wave and waveNum > state.wave then
+			state.wavesDone = state.wavesDone + 1
+		end
+		if waveNum > (state.waveMax or 0) then state.waveMax = waveNum end
+		state.wave = waveNum
+	end
+	if waveText then state.waveText = clip(waveText, 44) end
+	for _, lab in ipairs(refs.pity or {}) do
+		local ok, t = pcall(function() return tostring(lab.Text or "") end)
+		if ok and t ~= "" then
+			local a, b = t:match("(%d+)%s*/%s*(%d+)")
+			if a and b then
+				state.pity = { cur = tonumber(a), max = tonumber(b), text = clip(t, 34) }
+				break
+			end
+		end
+	end
+	if refs.damage then
+		local ok, t = pcall(function() return tostring(refs.damage.Text or "") end)
+		if ok and t ~= "" and t ~= state.lastHitText then
+			state.lastHitText = t
+			state.hits = state.hits + 1
+		end
+	end
+	local zone = "overworld"
+	pcall(function()
+		if (workspace:FindFirstChild("DungeonFighters") ~= nil) or (workspace:FindFirstChild("DungeonRoom") ~= nil) then
+			zone = "dungeon"
+		elseif workspace:FindFirstChild("DungeonLobby") ~= nil then
+			zone = "lobby"
+		end
+	end)
+	state.zone = zone
+	local units = 0
+	pcall(function()
+		local f = workspace:FindFirstChild("DungeonFighters")
+		local u = f and f:FindFirstChild("Units")
+		if u then units = #u:GetChildren() end
+	end)
+	state.units = units
+	if now >= (ui.enemiesAt or 0) then
+		ui.enemiesAt = now + 1.5
+		local enemies = 0
+		pcall(function()
+			local room = workspace:FindFirstChild("DungeonRoom")
+			if room then
+				for _, d in ipairs(room:GetDescendants()) do
+					if d:IsA("Humanoid") then enemies = enemies + 1 end
+				end
+			end
+		end)
+		state.enemies = enemies
+	end
+	scanDropsUI()
+end
+
+local function guiTextsOf(obj)
+	local parts = {}
+	pcall(function()
+		if obj:IsA("TextButton") or obj:IsA("ImageButton") or obj:IsA("TextLabel") then
+			if type(obj.Text) == "string" and obj.Text ~= "" then parts[#parts + 1] = obj.Text end
+		end
+	end)
+	pcall(function()
+		for i, d in ipairs(obj:GetDescendants()) do
+			if i > 40 then break end
+			local okT, isT = pcall(function() return d:IsA("TextLabel") or d:IsA("TextButton") end)
+			if okT and isT then
+				local okV, t = pcall(function() return d.Text end)
+				if okV and type(t) == "string" and t ~= "" then parts[#parts + 1] = t end
+			end
+		end
+	end)
+	return parts
+end
+
+local function itemScoreOf(parts, name)
+	local rank = 0
+	local boost = 0
+	for _, raw in ipairs(parts) do
+		local t = tostring(raw)
+		local r = rarityRankOf(t)
+		if r > rank then rank = r end
+		local plus = t:match("%+(%d+%.?%d*)%%")
+		if plus then boost = math.max(boost, tonumber(plus) or 0) end
+		local mult = t:match("[xX](%d+%.?%d*)")
+		if mult then
+			local m = tonumber(mult) or 0
+			if m < 100 then boost = math.max(boost, m * 100) end
+		end
+	end
+	local nr = rarityRankOf(name)
+	if nr > rank then rank = nr end
+	return rank * 10000 + math.floor(boost), rank
+end
+
+local function findInventoryRoot()
+	local pg = guiRoot()
+	if not pg then return nil end
+	local root = nil
+	pcall(function()
+		local bpg = pg:FindFirstChild("BackpackGui")
+		local bp = bpg and bpg:FindFirstChild("Backpack")
+		local inv = bp and bp:FindFirstChild("Inventory")
+		if inv then root = inv end
+	end)
+	if root then return root end
+	pcall(function()
+		for _, d in ipairs(pg:GetChildren()) do
+			local okN, n = pcall(function() return tostring(d.Name):lower() end)
+			if okN and n:find("inventory", 1, true) and d:FindFirstChild("ScrollingFrame", true) then
+				root = d
+				break
+			end
+		end
+	end)
+	return root
+end
+
+local function inventoryVisible(inv)
+	if not inv then return false end
+	local vis = true
+	pcall(function() vis = inv.Visible ~= false end)
+	if not vis then return false end
+	local p = inv.Parent
+	local depth = 0
+	while p and depth < 6 do
+		local okV, v = pcall(function() return p.Visible end)
+		if okV and v == false then return false end
+		p = p.Parent
+		depth = depth + 1
+	end
+	return true
+end
+
+local function scanInventory()
+	local inv = findInventoryRoot()
+	if not inv then return nil end
+	local grid = nil
+	pcall(function()
+		local sf = inv:FindFirstChild("ScrollingFrame", true)
+		if sf then grid = sf:FindFirstChild("UIGridFrame", true) or sf end
+	end)
+	if not grid then grid = inv end
+	local items = {}
+	pcall(function()
+		for _, child in ipairs(grid:GetChildren()) do
+			local okG, isGui = pcall(function() return child:IsA("GuiObject") end)
+			if okG and isGui then
+				local nm = "?"
+				pcall(function() nm = tostring(child.Name) end)
+				local texts = guiTextsOf(child)
+				local score, rank = itemScoreOf(texts, nm)
+				items[#items + 1] = {
+					btn = child, name = nm, texts = texts, score = score, rank = rank,
+					key = (nm .. "|" .. table.concat(texts, "|")):lower(),
+				}
+			end
+		end
+	end)
+	table.sort(items, function(a, b)
+		if a.score ~= b.score then return a.score > b.score end
+		return a.key < b.key
+	end)
+	state.invCount = #items
+	state.invItems = items
+	return items, inventoryVisible(inv)
+end
+
+local function equipBestNow()
+	local inv = findInventoryRoot()
+	if not inv or not inventoryVisible(inv) then
+		state.equipText = "open your inventory first"
+		return false, state.equipText
+	end
+	local items = scanInventory()
+	if not items or #items == 0 then
+		state.equipText = "inventory grid empty"
+		return false, state.equipText
+	end
+	local best = items[1]
+	pcall(function() pressButton(best.btn) end)
+	task.wait(0.16)
+	local equipBtn = nil
+	pcall(function()
+		for _, d in ipairs(inv:GetDescendants()) do
+			local okB, isB = pcall(function() return d:IsA("TextButton") or d:IsA("ImageButton") end)
+			if okB and isB then
+				local okV, vis = pcall(function() return d.Visible end)
+				if okV and vis ~= false then
+					local first = ""
+					local texts = guiTextsOf(d)
+					if texts[1] then first = tostring(texts[1]) end
+					local nm = (tostring(d.Name) .. " " .. first):lower()
+					if nm:find("equip", 1, true) and not nm:find("unequip", 1, true) then
+						equipBtn = d
+						break
+					end
+				end
+			end
+		end
+	end)
+	if equipBtn then
+		pcall(function() pressButton(equipBtn) end)
+	end
+	state.lastEquipKey = best.key
+	state.equipText = ("best %s · score %d%s"):format(
+		clip(best.name, 16), best.score, equipBtn and " · equipped" or " · pressed")
+	log("equip best · " .. clip(best.name, 24) .. (equipBtn and " · equip button" or ""), "green")
+	return true, state.equipText
+end
+
+local function autoEquipTick(now)
+	if not state.autoEquip or now < state.equipAt then return end
+	state.equipAt = now + 6
+	local inv = findInventoryRoot()
+	if inv and inventoryVisible(inv) then
+		local items = scanInventory()
+		if items and items[1] and items[1].key ~= state.lastEquipKey then
+			if now - (ui.lastEquipAt or 0) > 2 then
+				ui.lastEquipAt = now
+				equipBestNow()
+			end
+		end
+	else
+		state.equipText = "inventory closed"
+	end
+end
 
 -- ============================================================
 -- 7. UI KIT + WIDGETS
@@ -1632,6 +2287,7 @@ local function addToggleRow(parent, order, def)
 		local nextVal = not def.get()
 		def.set(nextVal)
 		def.sw.set(nextVal)
+		if saveFlags then saveFlags() end
 		if def.after then pcall(def.after, nextVal) end
 		if refreshStealRows then refreshStealRows() end
 		if refreshMoveRows then refreshMoveRows() end
@@ -1706,7 +2362,7 @@ local function signalConnections(signal)
 	return nil
 end
 
-local function pressButton(btn)
+pressButton = function(btn)
 	if not btn or not btn.Parent then return false, "button gone" end
 	local signals = {}
 	for _, sigName in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down", "MouseButton1Up" }) do
@@ -1875,6 +2531,40 @@ local stealDefs = {
 			log(v and "auto rebirth ON" or "auto rebirth OFF", v and "green" or "muted")
 		end,
 	},
+	{
+		key = "antiAfk", title = "Anti-AFK (built in)",
+		sub = "Sends a Space key every 45s so Roblox never idles you out",
+		get = function() return state.antiAfk ~= false end,
+		set = function(v)
+			state.antiAfk = v
+			state.antiAfkAt = 0
+			log(v and "anti-AFK ON" or "anti-AFK OFF", v and "green" or "muted")
+		end,
+	},
+	{
+		key = "autoLoad", title = "Auto load",
+		sub = "On join the PACK tab opens and saved toggles start · queue after teleport",
+		get = function() return state.autoLoad == true end,
+		set = function(v)
+			state.autoLoad = v
+			if v then
+				queueAutoLoad()
+				log("auto load ON · queued after teleport", "green")
+			else
+				log("auto load OFF", "muted")
+			end
+		end,
+	},
+	{
+		key = "autoEquip", title = "Auto equip best (inventory)",
+		sub = "Smart-scans the open inventory grid and equips the best item",
+		get = function() return state.autoEquip == true end,
+		set = function(v)
+			state.autoEquip = v
+			state.equipAt = 0
+			log(v and "auto equip ON" or "auto equip OFF", v and "green" or "muted")
+		end,
+	},
 }
 
 refreshStealRows = function()
@@ -1889,7 +2579,7 @@ end
 local function buildStealView(parent, order)
 	local actions = new("Frame", {
 		Parent = parent, BackgroundTransparency = 1, LayoutOrder = order or 1,
-		Size = UDim2.fromOffset(CARD_W, 40),
+		Size = UDim2.fromOffset(CARD_W, 80),
 	})
 	local stealBtn = new("TextButton", {
 		Parent = actions,
@@ -1925,6 +2615,35 @@ local function buildStealView(parent, order)
 		end
 		refreshStealRows()
 		log("all toggles off — current step finishes", "amber")
+	end)
+	local equipBtn = new("TextButton", {
+		Parent = actions,
+		Position = UDim2.fromOffset(0, 42),
+		Size = UDim2.fromOffset(196, 34),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.violet,
+		Font = Enum.Font.GothamBold, TextSize = 10, Text = "EQUIP BEST INV",
+		TextColor3 = COLOR.bg,
+	})
+	corner(equipBtn, 9)
+	equipBtn.Activated:Connect(function()
+		local ok, msg = equipBestNow()
+		log("equip best · " .. tostring(msg), ok and "green" or "amber")
+	end)
+	local claimBtn = new("TextButton", {
+		Parent = actions,
+		Position = UDim2.fromOffset(204, 42),
+		Size = UDim2.fromOffset(196, 34),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.raised,
+		Font = Enum.Font.GothamSemibold, TextSize = 10, Text = "CLAIM NOW",
+		TextColor3 = COLOR.cyan,
+	})
+	corner(claimBtn, 9)
+	stroke(claimBtn, COLOR.line, 1)
+	claimBtn.Activated:Connect(function()
+		local ok, res = claimAllNow()
+		log("claims · " .. tostring(res), ok and "green" or "amber")
 	end)
 	return actions
 end
@@ -2093,6 +2812,7 @@ local function setTab(key)
 	if ui.remotesView then ui.remotesView.Visible = key == "remotes" end
 	if ui.uiView then ui.uiView.Visible = key == "ui" end
 	if ui.dashView then ui.dashView.Visible = key == "dash" end
+	if ui.waveView then ui.waveView.Visible = key == "wave" end
 	if ui.sheet and ui.sheet.Visible then closeSheet() end
 	local render = tabRenderers[key]
 	if render then pcall(render) end
@@ -2240,12 +2960,13 @@ local function buildUI()
 	-- sub-tab row -----------------------------------------------------------------
 	ui.tabs = {}
 	local tabDefs = {
-		{ key = "steal", label = "STEAL", x = 8, w = 46 },
-		{ key = "packs", label = "PACKS", x = 58, w = 46 },
-		{ key = "move", label = "MOVE", x = 108, w = 40 },
-		{ key = "remotes", label = "REMOTES", x = 152, w = 62 },
-		{ key = "ui", label = "UI", x = 218, w = 26 },
-		{ key = "dash", label = "DASH", x = 248, w = 42 },
+		{ key = "steal", label = "STEAL", x = 8, w = 44 },
+		{ key = "packs", label = "PACKS", x = 56, w = 44 },
+		{ key = "move", label = "MOVE", x = 104, w = 40 },
+		{ key = "remotes", label = "REMOTES", x = 148, w = 58 },
+		{ key = "ui", label = "UI", x = 210, w = 22 },
+		{ key = "dash", label = "DASH", x = 236, w = 36 },
+		{ key = "wave", label = "WAVE", x = 276, w = 40 },
 	}
 	local tabY = EMBED and 3 or 0
 	for _, def in ipairs(tabDefs) do
@@ -2501,7 +3222,9 @@ local function buildUI()
 		{ "state", "STATE" }, { "task", "TASK" }, { "target", "TARGET" },
 		{ "packs", "PACKS" }, { "base", "BASE" }, { "carry", "CARRY" },
 		{ "move", "MOVE" }, { "snaps", "SNAPS" }, { "test", "SNAP TEST" },
-		{ "net", "NETWORK" }, { "claims", "CLAIMS" }, { "error", "LAST ERROR" },
+		{ "net", "NETWORK" }, { "claims", "CLAIMS" }, { "history", "HISTORY" },
+		{ "wave", "DUNGEON" }, { "drops", "DROPS" }, { "antiAfk", "ANTI-AFK" },
+		{ "error", "LAST ERROR" },
 	}
 	for i, d in ipairs(dashLabels) do
 		ui.dashRows[d[1]] = addStatRow(dashList, i, d[2])
@@ -2545,6 +3268,40 @@ local function buildUI()
 		TextXAlignment = Enum.TextXAlignment.Center,
 	})
 	copyCard.Activated:Connect(function() copyDashReport() end)
+
+	-- WAVE (dungeon) view -----------------------------------------------------------
+	makeView("waveView", "WaveView")
+	ui.waveHead = new("TextLabel", {
+		Parent = ui.waveView, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 7), Size = UDim2.fromOffset(280, 14),
+		Font = Enum.Font.Code, TextSize = 10, Text = "DUNGEON · live",
+		TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.muted,
+	})
+	local waveCopyBtn = new("TextButton", {
+		Parent = ui.waveView,
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0, HEAD_H / 2),
+		Size = UDim2.fromOffset(70, 24),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.cyan,
+		Font = Enum.Font.GothamBold, TextSize = 9, Text = "COPY",
+		TextColor3 = COLOR.bg,
+	})
+	corner(waveCopyBtn, 7)
+	waveCopyBtn.Activated:Connect(function() copyDashReport() end)
+	local waveList, waveCanvas = scrollList(ui.waveView, "WaveList")
+	ui.waveList = waveList
+	ui.updateWaveCanvas = waveCanvas
+	ui.waveRows = {}
+	local waveLabels = {
+		{ "wave", "WAVE" }, { "waveText", "WAVE TEXT" }, { "wavesDone", "WAVES DONE" },
+		{ "dungeons", "DUNGEONS DONE" }, { "pity", "PITY" }, { "hits", "HITS" },
+		{ "drops", "DROPS" }, { "rarest", "RAREST DROP" }, { "units", "UNITS" },
+		{ "enemies", "ENEMIES" }, { "zone", "ZONE" }, { "antiAfk", "ANTI-AFK" },
+		{ "equip", "EQUIP BEST" },
+	}
+	for i, d in ipairs(waveLabels) do
+		ui.waveRows[d[1]] = addStatRow(waveList, i, d[2])
+	end
 
 	-- log bar ----------------------------------------------------------------------
 	local logBar = new("Frame", {
@@ -3028,6 +3785,26 @@ local function buildReport()
 	lines[#lines + 1] = ("toggles: steal=%s sell=%s claim=%s tap=%s equip=%s rebirth=%s"):format(
 		tostring(state.stealOn), tostring(state.sellOn), tostring(state.claimOn), tostring(state.tapOn),
 		tostring(state.equipOn), tostring(state.rebirthOn))
+	lines[#lines + 1] = ("anti-afk=%s ticks=%d autoLoad=%s autoEquip=%s"):format(
+		tostring(state.antiAfk), state.antiAfkTicks, tostring(state.autoLoad), tostring(state.autoEquip))
+	lines[#lines + 1] = ("dungeon: zone=%s wave=%s max=%s done=%d dungeons=%d pity=%s hits=%d units=%d enemies=%d"):format(
+		tostring(state.zone), state.wave and tostring(state.wave) or "-", tostring(state.waveMax or 0),
+		state.wavesDone, state.dungeonsDone,
+		state.pity and ("%d/%d"):format(state.pity.cur, state.pity.max) or "-",
+		state.hits, state.units, state.enemies)
+	lines[#lines + 1] = ("wave text: %s"):format(tostring(state.waveText))
+	lines[#lines + 1] = ("drops=%d rarest=%s"):format(state.dropCount,
+		state.rarestDrop and state.rarestDrop.name or "-")
+	for i = math.max(1, #state.drops - 8), #state.drops do
+		local d = state.drops[i]
+		lines[#lines + 1] = ("  drop %s %s x%d%s"):format(d.t, d.name, d.count,
+			d.rarity ~= "" and (" · " .. d.rarity) or "")
+	end
+	lines[#lines + 1] = ("equip: %s"):format(tostring(state.equipText))
+	lines[#lines + 1] = "--- steal history ---"
+	for _, hline in ipairs(historyReport()) do
+		lines[#lines + 1] = hline
+	end
 	local found, missing = coreRemoteStatus()
 	lines[#lines + 1] = ("core remotes: %d/%d found"):format(#found, #CORE_REMOTES)
 	if #missing > 0 then
@@ -3089,6 +3866,15 @@ refreshDash = function()
 	rows.net.Text = ("%s · streaming %s"):format(ping and (tostring(ping) .. " ms") or "ping ?", streaming and "on" or "off")
 	rows.claims.Text = ("%d claims · %d sells · %d taps · %d rebirths"):format(
 		state.counts.claims, state.counts.sells, state.counts.taps, state.counts.rebirths)
+	rows.history.Text = historyText()
+	local lastH = state.history[#state.history]
+	rows.history.TextColor3 = lastH and (lastH.ok and COLOR.green or COLOR.amber) or COLOR.muted
+	rows.wave.Text = ("wave %s · done %d · %s"):format(
+		state.wave and tostring(state.wave) or "-", state.wavesDone, tostring(state.zone))
+	rows.drops.Text = ("%d drops · rarest %s"):format(
+		state.dropCount, state.rarestDrop and clip(state.rarestDrop.name, 22) or "-")
+	rows.antiAfk.Text = ("%s · %d ticks · equip %s"):format(
+		state.antiAfk and "ON" or "off", state.antiAfkTicks, clip(state.equipText, 20))
 	if state.lastError and state.lastError ~= "" then
 		rows.error.Text = clip(state.lastError, 50)
 		rows.error.TextColor3 = COLOR.red
@@ -3108,12 +3894,44 @@ refreshDash = function()
 	end
 end
 
+local function refreshWaveRows()
+	if not ui.waveRows then return end
+	local rows = ui.waveRows
+	rows.wave.Text = ("%s · max %s"):format(state.wave and tostring(state.wave) or "-", tostring(state.waveMax or 0))
+	rows.wave.TextColor3 = state.wave and COLOR.cyan or COLOR.text
+	rows.waveText.Text = tostring(state.waveText)
+	rows.wavesDone.Text = tostring(state.wavesDone)
+	rows.dungeons.Text = tostring(state.dungeonsDone)
+	if state.pity then
+		rows.pity.Text = ("%d / %d"):format(state.pity.cur, state.pity.max)
+		rows.pity.TextColor3 = (state.pity.max > 0 and state.pity.cur >= state.pity.max) and COLOR.amber or COLOR.text
+	else
+		rows.pity.Text = "-"
+		rows.pity.TextColor3 = COLOR.muted
+	end
+	rows.hits.Text = tostring(state.hits)
+	rows.drops.Text = ("%d · %d kinds"):format(state.dropCount, #state.drops)
+	if state.rarestDrop then
+		rows.rarest.Text = clip(state.rarestDrop.name .. (state.rarestDrop.rarity ~= "" and (" · " .. state.rarestDrop.rarity) or ""), 40)
+		rows.rarest.TextColor3 = COLOR.amber
+	else
+		rows.rarest.Text = "-"
+		rows.rarest.TextColor3 = COLOR.muted
+	end
+	rows.units.Text = tostring(state.units)
+	rows.enemies.Text = tostring(state.enemies)
+	rows.zone.Text = tostring(state.zone)
+	rows.antiAfk.Text = ("%s · %d ticks"):format(state.antiAfk and "ON" or "off", state.antiAfkTicks)
+	rows.equip.Text = tostring(state.equipText)
+end
+
 tabRenderers.steal = function() refreshStealRows() end
 tabRenderers.packs = function() refreshPackList() end
 tabRenderers.move = function() refreshMoveRows() end
 tabRenderers.remotes = function() refreshRemotes() end
 tabRenderers.ui = function() refreshUiList() end
 tabRenderers.dash = function() refreshDash() end
+tabRenderers.wave = function() refreshWaveRows() end
 
 -- ============================================================
 -- 13. BOOT — standalone window or hosted PACK tab
@@ -3251,9 +4069,19 @@ local function startAmbient()
 			if state.stealOn and not state.busy then
 				task.spawn(runStealCycle)
 			end
+			antiAfkTick(now)
+			autoEquipTick(now)
+			if now >= (ui.waveAt or 0) then
+				ui.waveAt = now + 0.4
+				readDungeonState(now)
+			end
 			if ui.tab == "dash" and now >= (ui.dashNext or 0) then
 				ui.dashNext = now + 0.5
 				refreshDash()
+			end
+			if ui.tab == "wave" and now >= (ui.waveNext or 0) then
+				ui.waveNext = now + 0.5
+				refreshWaveRows()
 			end
 			task.wait(0.1)
 		end
@@ -3305,6 +4133,7 @@ local api = nil
 local function boot()
 	if not game:IsLoaded() then game.Loaded:Wait() end
 	loadArgs()
+	loadFlags()
 	buildUI()
 	buildSheet(ui.root)
 	setTab("steal")
@@ -3315,6 +4144,8 @@ local function boot()
 		refreshMoveRows()
 		refreshPackList()
 		refreshDash()
+		refreshWaveRows()
+		if state.autoLoad then queueAutoLoad() end
 		if type(HOST) == "table" then
 			HOST.stop = function()
 				for _, def in ipairs(stealDefs) do def.set(false) end
@@ -3323,7 +4154,8 @@ local function boot()
 		end
 		if type(HOST.mounted) == "function" then pcall(HOST.mounted, ui.root) end
 		setStatus("READY", "green")
-		log(("PACK tab ready · %d remotes"):format(#allRemotes()), "green")
+		log(("PACK tab ready · %d remotes · anti-afk %s · auto load %s"):format(
+			#allRemotes(), state.antiAfk and "ON" or "off", state.autoLoad and "ON" or "off"), "green")
 		return
 	end
 
@@ -3345,6 +4177,8 @@ local function boot()
 	refreshMoveRows()
 	refreshPackList()
 	refreshDash()
+	refreshWaveRows()
+	if state.autoLoad then queueAutoLoad() end
 
 	api = {
 		show = function() setWindowVisible(true) end,

@@ -288,12 +288,26 @@ Upgrade / Boost, Rebirth.Request, Summon.Roll, …), leaderstats Cash · Speed �
 Money/s (StringValue) and the prompts (pack / steal / open / treadmill / …).
 
 * **STEAL sub-tab** — green/gray toggle switches: Auto steal · best luck
-  (stream every zone → scan → best luck pack → travel → steal prompt → carry
-  confirm → travel home → place with `Packs.PlaceOwned { Position, PackId }`
-  or a place prompt), Auto sell (SellHeld → SellInventory fallback), Auto
-  claim (Daily, FreeGift, Offline, Index — 30s), Treadmill autotap (0.4s),
-  Equip best (Packs.EquipBest after placing), Auto rebirth (60s). Buttons:
-  STEAL BEST NOW and STOP.
+  (stream every zone → scan → prefers packs with a steal prompt → travel →
+  steal prompt with fire + hold retries → carry confirm by attribute, pack
+  removal or PackId on the character → travel home → place with
+  `Packs.PlaceOwned` / PlacePack / Place / PlaceUnit / Deliver `{ Position,
+  PackId }` or a place prompt; no base found = steal still counts), Auto sell
+  (SellHeld → SellInventory fallback), Auto claim (Daily, FreeGift, Offline,
+  Index — 30s), Treadmill autotap (0.4s), Equip best (Packs.EquipBest after
+  placing), Auto rebirth (60s), **Anti-AFK** (built in: Space key via
+  VirtualInputManager every 45s, VirtualUser / keypress fallback), **Auto
+  load** (saved toggles restore on join, queue_on_teleport runs the scanner
+  again after a teleport) and **Auto equip best** (smart-scans the open
+  inventory grid, ranks by rarity words + boost values, presses the best item
+  then its Equip button). Buttons: STEAL BEST NOW, STOP, EQUIP BEST INV,
+  CLAIM NOW. Failed targets are blacklisted for 8s and every attempt is
+  recorded in the steal history.
+* **WAVE sub-tab** — live dungeon dashboard: WAVE and the live wave text
+  (boss incoming / skipped), WAVES DONE, DUNGEONS DONE (rewards panel seen),
+  PITY (X/180 parsed from the HUD), HITS (combo damage changes), DROPS and
+  RAREST DROP (from the Rewards UI), UNITS / ENEMIES, ZONE (overworld /
+  lobby / dungeon), ANTI-AFK and EQUIP BEST — plus COPY.
 * **PACKS sub-tab** — SCAN streams all zones (`RequestStreamAroundAsync`) and
   ranks packs by luck score (attribute → `PacksConfig` → rarity/mutations),
   best luck marked BEST; tap a row to steal that pack once.
@@ -308,8 +322,15 @@ Money/s (StringValue) and the prompts (pack / steal / open / treadmill / …).
 * **UI sub-tab** — PlayerGui buttons, searchable; tap to press, hold to copy.
 * **DASH sub-tab** — live dashboard of everything it is doing (state, task,
   target, packs, base, carry, move, snap-backs, snap test, network, claims,
-  last error), an ISSUES block that says in plain words what is wrong, and
-  COPY (also the COPY DASHBOARD REPORT card) for sending the report back.
+  HISTORY — ok/FAIL steal history with the last attempt, DUNGEON wave/done/
+  zone, DROPS + rarest, ANTI-AFK ticks + equip state, last error), an ISSUES
+  block that says in plain words what is wrong, and COPY (also the COPY
+  DASHBOARD REPORT card) for sending the report back; the copied report now
+  includes steal history, drops, dungeon stats, anti-AFK and equip lines.
+* **Auto load** — the scanner opens the game tab for the current game by
+  itself on start; with Auto load on, PackHub restores the saved toggles from
+  `pack_hub_flags.txt`, saves them on every switch, and queues the scanner
+  loader with `queue_on_teleport` so it comes back after a teleport/rejoin.
 
 Console: `_G.PACK.show() / hide() / toggle() / steal() / scan() / report() / destroy()`
 (standalone run only; the hosted tab is stopped with the hub).

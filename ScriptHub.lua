@@ -5024,6 +5024,16 @@ local function boot()
 	else
 		startScan()
 	end
+
+	-- auto load: open the game tab for this game as soon as the hub is up ----
+	if ui.gameTabWanted and #ui.gameTabWanted > 0 then
+		local firstTab = ui.gameTabWanted[1]
+		task.delay(0.7, function()
+			if ui.tab == "scanner" and ui.tabs and ui.tabs[firstTab] then
+				setTab(firstTab)
+			end
+		end)
+	end
 end
 
 boot()
