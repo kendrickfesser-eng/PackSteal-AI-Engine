@@ -3181,11 +3181,11 @@ INVX.invHead = function()
 			ui.invScanPill.BackgroundColor3 = COLOR.amber
 			ui.invScanPill.TextColor3 = COLOR.bg
 		elseif state.autoScan ~= false then
-			ui.invScanPill.Text = "AUTO SCAN · ON"
+			ui.invScanPill.Text = "AUTO SCAN · 2s"
 			ui.invScanPill.BackgroundColor3 = COLOR.cyan
 			ui.invScanPill.TextColor3 = COLOR.bg
 		else
-			ui.invScanPill.Text = "AUTO SCAN · OFF"
+			ui.invScanPill.Text = "AI OFF"
 			ui.invScanPill.BackgroundColor3 = COLOR.raised
 			ui.invScanPill.TextColor3 = COLOR.muted
 		end
@@ -3195,89 +3195,123 @@ INVX.invHead = function()
 		if scanning then
 			ui.invDesc.Text = ("auto scanning… %s"):format(clip(tostring(state.invText or ""), 34))
 		elseif #list > 0 then
-			ui.invDesc.Text = ("%s · UNITS → ITEMS → GEARS → AURAS → PACKS"):format(clip(tostring(state.invText or "-"), 14))
+			ui.invDesc.Text = ("%s · best %s"):format(clip(tostring(state.invText or "-"), 16), clip(tostring(list[1] and list[1].name or "-"), 18))
 		else
-			ui.invDesc.Text = ("%s · opens the inventory, scans and closes it again"):format(clip(tostring(state.invText or "-"), 20))
+			ui.invDesc.Text = ("%s · reads the game UI without opening it"):format(clip(tostring(state.invText or "-"), 18))
 		end
 	end
 end
 
-INVX.scanInventoryAll = function(maxDetail)
-	maxDetail = tonumber(maxDetail) or 8
-	local okOpen, inv, whyOpen = INVX.ensureOpen()
-	if not okOpen or not inv or not inventoryVisible(inv) then
-		state.invText = tostring(whyOpen or "inventory closed")
-		if INVX.invHead then INVX.invHead() end
-		if refreshInv then refreshInv() end
-		if INVX.refreshRank then INVX.refreshRank() end
-		return false, state.invText
+INVX.catOf = function(inst)
+	local p = inst
+	for _ = 1, 8 do
+		p = p and p.Parent
+		if not p then break end
+		local n = ""
+		pcall(function() n = tostring(p.Name):lower() end)
+		if n:find("unit", 1, true) then return "UNITS" end
+		if n:find("gear", 1, true) then return "GEARS" end
+		if n:find("aura", 1, true) then return "AURAS" end
+		if n:find("pack", 1, true) then return "PACKS" end
+		if n:find("item", 1, true) then return "ITEMS" end
+		if n:find("mount", 1, true) then return "MOUNTS" end
 	end
-	local openedByHub = whyOpen == "opened"
-	state.invText = "scanning…"
-	if INVX.invHead then INVX.invHead() end
-	local tabs = INVX.findCategoryTabs()
-	local all = {}
-	local selected = 0
-	local function gather(cat)
-		local items = scanInventory()
-		if not items then return end
-		local grid = nil
-		pcall(function()
-			local sf = inv:FindFirstChild("ScrollingFrame", true)
-			if sf then grid = sf:FindFirstChild("UIGridFrame", true) or sf end
-		end)
-		for _, it in ipairs(items) do
-			local parts = it.texts
-			local stats = INVX.parseStats(parts)
-			local missing = stats.damage == nil and stats.health == nil and stats.money == nil
-				and stats.size == nil and stats.mutated == nil
-			if missing and selected < maxDetail and it.btn and it.btn.Parent and ui.root ~= nil and ui.root.Visible ~= false then
-				selected = selected + 1
-				pcall(function() pressButton(it.btn) end)
-				task.wait(0.12)
-				local deep = INVX.parseStats(INVX.panelTexts(inv, grid))
-				for k, v in pairs(deep) do
-					if type(k) == "string" and stats[k] == nil and k ~= "rarityRank" and k ~= "rarity" then
-						stats[k] = v
+	return "UNITS"
+end
+
+-- workaround scan: read the game's unit cards straight out of PlayerGui, open or hidden
+INVX.collectCards = function()
+	local pg = guiRoot()
+	if not pg then return {} end
+	local own = INVX.ownScreen()
+	local cards = {}
+	local n = 0
+	pcall(function()
+		for _, d in ipairs(pg:GetDescendants()) do
+			n = n + 1
+			if n > 14000 then break end
+			local okB, isB = pcall(function() return d:IsA("GuiButton") end)
+			if okB and isB then
+				local skip = false
+				if own then pcall(function() skip = d:IsDescendantOf(own) end) end
+				if not skip then
+					local texts = {}
+					local imgs = 0
+					pcall(function()
+						for _, c in ipairs(d:GetDescendants()) do
+							if #texts >= 24 and imgs >= 1 then break end
+							local okL, isL = pcall(function() return c:IsA("TextLabel") or c:IsA("TextButton") end)
+							if okL and isL then
+								local okX, t = pcall(function() return c.Text end)
+								if okX and type(t) == "string" and t ~= "" and #texts < 24 then texts[#texts + 1] = t end
+							end
+							if imgs < 1 then
+								local okI, isI = pcall(function() return c:IsA("ImageLabel") or c:IsA("ImageButton") end)
+								if okI and isI then imgs = imgs + 1 end
+							end
+						end
+					end)
+					if #texts > 0 then
+						local hasLvl, hasYen = false, false
+						for _, t in ipairs(texts) do
+							if t:match("[Ll][Vv][Ll]?%.?%s*%d+") then hasLvl = true end
+							if t:find("¥", 1, true) then hasYen = true end
+						end
+						if hasLvl or (hasYen and imgs > 0) then
+							cards[#cards + 1] = { btn = d, texts = texts, cat = INVX.catOf(d) }
+						end
 					end
 				end
-				if (tonumber(deep.rarityRank) or 0) > (tonumber(stats.rarityRank) or 0) then
-					stats.rarityRank = deep.rarityRank
-					stats.rarity = deep.rarity
-				end
 			end
-			local label = it.name
-			for _, p in ipairs(parts) do
-				local pl = tostring(p)
-				if not pl:match("^%s*[xX]?%d+%s*$") and #pl > 0 then
-					label = stripTags(pl)
-					break
-				end
-			end
-			all[#all + 1] = {
-				cat = cat, name = clip(label, 26), rawName = it.name,
-				count = INVX.countTextOf(parts), texts = parts, score = it.score,
-				rank = (tonumber(stats.rarityRank) or 0) > 0 and stats.rarityRank or it.rank,
-				stats = stats, img = INVX.itemImageOf(it.btn), btn = it.btn,
-				key = it.key .. "|" .. cat,
-			}
 		end
+	end)
+	return cards
+end
+
+INVX.scanInventoryAll = function(maxDetail)
+	state.invText = "scanning…"
+	if INVX.invHead then INVX.invHead() end
+	local cards = INVX.collectCards()
+	local all = {}
+	local selected = 0
+	for _, card in ipairs(cards) do
+		local parts = card.texts
+		local stats = INVX.parseStats(parts)
+		local label, bestLen = "", 0
+		for _, p in ipairs(parts) do
+			local pl = stripTags(p)
+			if pl ~= "" and not pl:match("^%s*[xX]?%d+%s*$") and not pl:match("^[Ll][Vv][Ll]?%.") and not pl:find("¥", 1, true) then
+				local lower = pl:lower()
+				if not lower:find("equipped", 1, true) and not lower:find("locked", 1, true) then
+					if #pl > bestLen then bestLen = #pl; label = pl end
+				end
+			end
+		end
+		if label == "" then
+			pcall(function() label = tostring(card.btn.Name) end)
+		end
+		local inc = (stats.income and tonumber(stats.income.num)) or 0
+		local rr = tonumber(stats.rarityRank) or 0
+		all[#all + 1] = {
+			cat = card.cat, name = clip(label, 26), rawName = tostring(card.btn.Name or label),
+			count = INVX.countTextOf(parts), texts = parts,
+			score = inc + rr * 100, rank = rr, stats = stats,
+			img = INVX.itemImageOf(card.btn), btn = card.btn,
+			key = (tostring(card.btn.Name) .. "|" .. tostring(label) .. "|" .. table.concat(parts, "|")):lower(),
+		}
 	end
-	if #tabs == 0 then
-		gather("INV")
-	else
-		local ti = 0
-		for _, t in ipairs(tabs) do
-			ti = ti + 1
-			state.invText = ("scanning %s · %d/%d"):format(tostring(t.word), ti, #tabs)
-			if INVX.invHead then INVX.invHead() end
-			pcall(function() pressButton(t.btn) end)
-			task.wait(0.18)
-			gather(t.word)
-		end
-		if tabs[1] and tabs[1].btn then
-			pcall(function() pressButton(tabs[1].btn) end)
-			task.wait(0.1)
+	if #all > 0 then
+		local inv = findInventoryRoot()
+		if inv then
+			local deep = INVX.parseStats(INVX.panelTexts(inv, nil))
+			for i = 1, #all do
+				if i > 6 then break end
+				for k, v in pairs(deep) do
+					if type(k) == "string" and all[i].stats[k] == nil and k ~= "rarityRank" and k ~= "rarity" then
+						all[i].stats[k] = v
+					end
+				end
+			end
 		end
 	end
 	for _, it in ipairs(all) do
@@ -3309,26 +3343,20 @@ INVX.scanInventoryAll = function(maxDetail)
 		if a.score ~= b.score then return a.score > b.score end
 		return tostring(a.key) < tostring(b.key)
 	end)
+	local prevCount = state.invCount or 0
 	state.invAll = all
 	state.invAllAt = os.clock()
 	state.invCount = #all
 	if #all == 0 then
-		state.invText = "inventory empty"
+		state.invText = "no unit cards in the game UI yet"
 	else
-		state.invText = ("%d items · %d stats read"):format(#all, selected)
-	end
-	-- release the body: if the hub opened the game inventory itself, close it again
-	if openedByHub and not state.autoEquip then
-		local btn = INVX.findInventoryButton()
-		if btn then
-			pcall(function() pressButton(btn) end)
-			task.wait(0.12)
-		end
+		state.invText = ("%d cards · %d stats read"):format(#all, selected)
+		if #all ~= prevCount then log(("auto scan · %d cards · best %s"):format(#all, tostring(all[1] and all[1].name or "-")), "cyan") end
 	end
 	if INVX.invHead then INVX.invHead() end
 	if refreshInv then refreshInv() end
 	if INVX.refreshRank then INVX.refreshRank() end
-	return true, state.invText
+	return #all > 0, state.invText
 end
 
 INVX.equipItem = function(item)
@@ -4224,15 +4252,13 @@ local function buildUI()
 	-- sub-tab row -----------------------------------------------------------------
 	ui.tabs = {}
 	local tabDefs = {
-		{ key = "steal", label = "STEAL", x = 8, w = 40 },
-		{ key = "packs", label = "PACKS", x = 50, w = 40 },
-		{ key = "inv", label = "INV", x = 92, w = 30 },
-		{ key = "move", label = "MOVE", x = 124, w = 36 },
-		{ key = "remotes", label = "REMOTES", x = 162, w = 50 },
-		{ key = "ui", label = "UI", x = 214, w = 20 },
-		{ key = "dash", label = "DASH", x = 236, w = 34 },
-		{ key = "wave", label = "WAVE", x = 272, w = 34 },
-		{ key = "rank", label = "RANK", x = 308, w = 34 },
+		{ key = "steal", label = "STEAL", x = 8, w = 44 },
+		{ key = "packs", label = "PACKS", x = 54, w = 44 },
+		{ key = "inv", label = "INV", x = 100, w = 32 },
+		{ key = "move", label = "MOVE", x = 134, w = 44 },
+		{ key = "dash", label = "DASH", x = 180, w = 40 },
+		{ key = "wave", label = "WAVE", x = 222, w = 40 },
+		{ key = "rank", label = "RANK", x = 264, w = 40 },
 	}
 	local tabY = EMBED and 3 or 0
 	for _, def in ipairs(tabDefs) do
@@ -4595,37 +4621,13 @@ local function buildUI()
 	})
 	ui.invScanPill = new("TextLabel", {
 		Parent = ui.invView,
-		Position = UDim2.fromOffset(158, 4), Size = UDim2.fromOffset(92, 14),
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0, HEAD_H / 2),
+		Size = UDim2.fromOffset(96, 22),
 		BackgroundTransparency = 0, BorderSizePixel = 0, BackgroundColor3 = COLOR.cyan,
-		Font = Enum.Font.GothamBold, TextSize = 8, Text = "AUTO SCAN · ON",
+		Font = Enum.Font.GothamBold, TextSize = 8, Text = "AUTO SCAN · 2s",
 		TextXAlignment = Enum.TextXAlignment.Center, TextColor3 = COLOR.bg,
 	})
-	corner(ui.invScanPill, 4)
-	local invScanBtn = new("TextButton", {
-		Parent = ui.invView,
-		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0, HEAD_H / 2),
-		Size = UDim2.fromOffset(70, 24),
-		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
-		BackgroundColor3 = COLOR.cyan,
-		Font = Enum.Font.GothamBold, TextSize = 9, Text = "SCAN",
-		TextColor3 = COLOR.bg,
-	})
-	corner(invScanBtn, 7)
-	invScanBtn.Activated:Connect(function()
-		if ui.invScanning then
-			log("inv scan already running", "amber")
-			return
-		end
-		ui.invScanning = true
-		state.invText = "scanning…"
-		if INVX.invHead then INVX.invHead() end
-		task.spawn(function()
-			local ok, res = INVX.scanInventoryAll(16)
-			ui.invScanning = false
-			if INVX.invHead then INVX.invHead() end
-			log("inv scan · " .. tostring(res), ok and "green" or "amber")
-		end)
-	end)
+	corner(ui.invScanPill, 6)
 	ui.invOverview = new("TextLabel", {
 		Parent = ui.invView, BackgroundTransparency = 1,
 		Position = UDim2.fromOffset(12, 28), Size = UDim2.fromOffset(BASE_W - 24, 26),
@@ -4687,7 +4689,7 @@ local function buildUI()
 	invLayout.Padding = UDim.new(0, 8)
 	invLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
 	ui.updateInvCanvas = autoCanvas(invGrid, invLayout)
-	addDesc(invGrid, "The hub presses the game's inventory button by itself and reads every unit, gear, item, aura and pack. The best ones are selected once to read their real stats — SIZE · DMG · HP · MONEY · MUTATED — one card per item going down, best first. Tap a card to equip it · hold to copy.")
+	addDesc(invGrid, "Reads the game's unit cards straight from the game UI every 2 seconds — the inventory does not need to be open. Cards show the character art, name, level, income per second, rarity and mutation. Tap a card to equip it · hold to copy.")
 	ui.invEmpty = new("TextLabel", {
 		Parent = ui.invView, BackgroundTransparency = 1,
 		Position = UDim2.fromOffset(20, HEAD_H + 44),
@@ -4712,36 +4714,20 @@ local function buildUI()
 		TextTruncate = Enum.TextTruncate.AtEnd,
 		TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.muted,
 	})
-	local rankScanBtn = new("TextButton", {
+	ui.rankScanPill = new("TextLabel", {
 		Parent = ui.rankView,
 		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0, HEAD_H / 2),
-		Size = UDim2.fromOffset(70, 24),
-		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
-		BackgroundColor3 = COLOR.raised,
-		Font = Enum.Font.GothamSemibold, TextSize = 9, Text = "RESCAN",
-		TextColor3 = COLOR.cyan,
+		Size = UDim2.fromOffset(96, 22),
+		BackgroundTransparency = 0, BorderSizePixel = 0, BackgroundColor3 = COLOR.raised,
+		Font = Enum.Font.GothamBold, TextSize = 8, Text = "AUTO RANK · 2s",
+		TextXAlignment = Enum.TextXAlignment.Center, TextColor3 = COLOR.cyan,
 	})
-	corner(rankScanBtn, 7)
-	stroke(rankScanBtn, COLOR.line, 1)
-	rankScanBtn.Activated:Connect(function()
-		if ui.invScanning then
-			log("inv scan already running", "amber")
-			return
-		end
-		ui.invScanning = true
-		state.invText = "scanning…"
-		if INVX.invHead then INVX.invHead() end
-		task.spawn(function()
-			local ok, res = INVX.scanInventoryAll(16)
-			ui.invScanning = false
-			if INVX.invHead then INVX.invHead() end
-			log("inv scan · " .. tostring(res), ok and "green" or "amber")
-		end)
-	end)
+	corner(ui.rankScanPill, 6)
+	stroke(ui.rankScanPill, COLOR.line, 1)
 	local rankList, rankCanvas = scrollList(ui.rankView, "RankList")
 	ui.rankList = rankList
 	ui.updateRankCanvas = rankCanvas
-	addDesc(rankList, "Smart score = rarity + mutated + damage + money/s + health + size + boost. Every category is ranked best first — tap a card to equip it · hold to copy.")
+	addDesc(rankList, "Smart score = income + rarity + mutated + damage + health + size + level + boost. Every category is ranked best first — tap a card to equip it · hold to copy.")
 	ui.rankRows = {
 		all = addStatRow(rankList, 1, "BEST OVERALL"),
 		unit = addStatRow(rankList, 2, "BEST UNIT"),
@@ -4750,7 +4736,7 @@ local function buildUI()
 		pack = addStatRow(rankList, 5, "BEST PACK"),
 		item = addStatRow(rankList, 6, "BEST ITEM"),
 	}
-	ui.rankEmpty = emptyLabel(ui.rankView, "Nothing ranked yet — the INV scan fills this by itself (or press RESCAN).")
+	ui.rankEmpty = emptyLabel(ui.rankView, "Nothing ranked yet — the 2s auto scan fills this by itself.")
 
 	-- log bar ----------------------------------------------------------------------
 	local logBar = new("Frame", {
@@ -5921,35 +5907,22 @@ local function startAmbient()
 			end
 			if state.autoScan ~= false then
 				if now >= (ui.invAutoAt or 0) then
-					ui.invAutoAt = now + 1
-					if not ui.invScanning and not ui.invOpening then
-						local inv = findInventoryRoot()
-						local onInv = ui.tab == "inv" or ui.tab == "rank"
-						local shown = ui.root ~= nil and ui.root.Visible ~= false
-						if shown then
-							pcall(function()
-								local p = ui.root
-								local depth = 0
-								while p and depth < 6 do
-									if p.Visible == false then shown = false; break end
-									p = p.Parent
-									depth = depth + 1
-								end
-							end)
-						end
-						local isOpen = inv ~= nil and inventoryVisible(inv)
-						local stale = (state.invAllAt or 0) == 0 or (now - (state.invAllAt or 0)) > 10
-						local wantOpen = ((onInv and shown) or state.autoEquip) and stale
-						if isOpen or wantOpen then
-							ui.invScanning = true
+					ui.invAutoAt = now + 2
+					if not ui.invScanning then
+						ui.invScanning = true
+						if INVX.invHead then INVX.invHead() end
+						task.spawn(function()
+							local ok, res = INVX.scanInventoryAll()
+							ui.invScanning = false
+							-- self-check AI: if the scan came back empty twice, note it instead of pretending it worked
+							if not ok then
+								state.aiMisses = (state.aiMisses or 0) + 1
+								if state.aiMisses == 3 then log("self-check · no unit cards found in the game UI yet", "amber") end
+							else
+								state.aiMisses = 0
+							end
 							if INVX.invHead then INVX.invHead() end
-							task.spawn(function()
-								if not isOpen then state.invText = "opening inventory…" end
-								INVX.scanInventoryAll(onInv and 10 or 4)
-								ui.invScanning = false
-								if INVX.invHead then INVX.invHead() end
-							end)
-						end
+						end)
 					end
 				end
 				if now >= (ui.packAutoAt or 0) then
