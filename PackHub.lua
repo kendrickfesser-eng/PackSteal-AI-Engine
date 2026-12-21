@@ -959,12 +959,12 @@ local state = {
 	invText = "not scanned yet",
 	autoTrain = true,
 	trainCooldownUntil = 0,
-	glideSpeed = 100,
+	glideSpeed = 200,
 	glidePause = 0.08,
 	snapBacks = 0,
 	slowModeOff = false,
 	turboOn = false,
-	turboSpeed = 200,
+	turboSpeed = 240,
 	turboWalk = 60,
 	turboStep = 0,
 	turboSaved = nil,
@@ -1192,12 +1192,12 @@ local function travelTo(target, opts)
 	local maxTime = opts.maxTime or 25
 	local stopWhen = opts.stopWhen
 	local GLIDE_LIFT = 6 -- height above the route while gliding in the air
-	-- RAY HUB: AlignPosition (OneAttachment) is the mover the game lets through — 100 studs/s is the best
-	-- (103% moved, 0.1 drift), 200 is still clean, 320 gets pulled back. No tween, no WalkSpeed change.
-	local glideSpeed = tonumber(state.glideSpeed) or 100
+	-- RAY HUB: a CFrame glide is what the server lets through up to 240 studs/s (tween 240 → drift 0.4;
+	-- tween 320 → pulled back 88.7). No physics mover, no CanCollide changes, no WalkSpeed writes.
+	local glideSpeed = tonumber(state.glideSpeed) or 200
 	local microStep = 0
 	if state.turboOn then
-		glideSpeed = tonumber(state.turboSpeed) or 200
+		glideSpeed = tonumber(state.turboSpeed) or 240
 		microStep = tonumber(state.turboStep) or 0
 	end
 	local t0 = os.clock()
@@ -1211,66 +1211,6 @@ local function travelTo(target, opts)
 	local function aborted()
 		return ui.halt or state.stealAbort
 	end
-	-- RAY HUB mover: AlignPosition (OneAttachment, huge force, Responsiveness 200) pulled toward a point
-	-- that marches ahead at glideSpeed — the bypass the game lets through.
-	local mover, moverAtt = nil, nil
-	local function makeMover()
-		if mover then return mover end
-		pcall(function()
-			local hrp = getHRP()
-			if not hrp then return end
-			moverAtt = Instance.new("Attachment")
-			moverAtt.Parent = hrp
-			local m = Instance.new("AlignPosition")
-			m.Mode = Enum.PositionAlignmentMode.OneAttachment
-			m.Attachment0 = moverAtt
-			m.MaxForce = math.huge
-			m.MaxVelocity = math.huge
-			m.Responsiveness = 200
-			m.ApplyAtCenterOfMass = false
-			m.Position = hrp.Position
-			m.Parent = hrp
-			mover = m
-		end)
-		return mover
-	end
-	local function dropMover()
-		pcall(function() if mover then mover:Destroy() end end)
-		pcall(function() if moverAtt then moverAtt:Destroy() end end)
-		mover, moverAtt = nil, nil
-	end
-	-- the mover is physics, so ghost the character through props while it travels the route
-	local ghostSaved = nil
-	local function setGhost(on)
-		local hrp = getHRP()
-		local ch = hrp and hrp.Parent
-		if not ch then return end
-		if on then
-			if ghostSaved then return end
-			ghostSaved = {}
-			pcall(function()
-				for _, d in ipairs(ch:GetDescendants()) do
-					if d:IsA("BasePart") then
-						ghostSaved[d] = d.CanCollide
-						d.CanCollide = false
-					end
-				end
-			end)
-		else
-			if not ghostSaved then return end
-			pcall(function()
-				for d, v in pairs(ghostSaved) do
-					if d and d.Parent then d.CanCollide = v end
-				end
-			end)
-			ghostSaved = nil
-		end
-	end
-	local function cleanup()
-		dropMover()
-		setGhost(false)
-		stopMove()
-	end
 	local r0, h0 = getHRP(), getHum()
 	if not (r0 and h0) then move.lastStatus = "no character"; return false, "no_character" end
 	-- route: pathfinding waypoints when the map allows it, otherwise a straight glide
@@ -1281,7 +1221,7 @@ local function travelTo(target, opts)
 		pcall(function()
 			local path = PS:CreatePath({
 				AgentRadius = 2, AgentHeight = 5, AgentCanJump = true,
-				AgentMaxSlope = 50, WaypointSpacing = 6,
+				AgentMaxSlope = 50, WaypointSpacing = 10,
 			})
 			path:ComputeAsync(r0.Position, target)
 			if path.Status == Enum.PathStatus.Success then
@@ -1296,9 +1236,6 @@ local function travelTo(target, opts)
 	end
 	route[#route] = target
 	move.lastStatus = "glide · " .. tostring(#route - 1) .. " points"
-	-- RAY HUB: the character must be ours while the AlignPosition drives it, and ghosts through props
-	pcall(function() r0:SetNetworkOwner(LP) end)
-	setGhost(true)
 	for i = 2, #route do
 		local point = route[i]
 		local isLast = i == #route
@@ -1306,10 +1243,10 @@ local function travelTo(target, opts)
 		local goal = point
 		if not isLast then goal = point + Vector3.new(0, GLIDE_LIFT, 0) end
 		local hrp, hum = getHRP(), getHum()
-		if not (hrp and hum) then cleanup(); move.lastStatus = "no character"; return false, "no_character" end
-		if aborted() then cleanup(); move.lastStatus = "halted"; return false, "halted" end
-		if stopWhen and stopWhen() then cleanup(); move.lastStatus = "stopped"; return true, "stopped" end
-		if (tonumber(hum.Health) or 0) <= 0 then cleanup(); move.lastStatus = "dead"; return false, "dead" end
+		if not (hrp and hum) then stopMove(); move.lastStatus = "no character"; return false, "no_character" end
+		if aborted() then stopMove(); move.lastStatus = "halted"; return false, "halted" end
+		if stopWhen and stopWhen() then stopMove(); move.lastStatus = "stopped"; return true, "stopped" end
+		if (tonumber(hum.Health) or 0) <= 0 then stopMove(); move.lastStatus = "dead"; return false, "dead" end
 		local from = hrp.Position
 		local delta = goal - from
 		local dist = delta.Magnitude
@@ -1328,153 +1265,104 @@ local function travelTo(target, opts)
 				local cf = nil
 				pcall(function() cf = CFrame.lookAt(segGoal, look) end)
 				if not cf then cf = CFrame.new(segGoal) end
-				local moverNow = makeMover()
-				if moverNow then
-					local segStart = os.clock()
-					local segDur = math.clamp(seg / glideSpeed, 0.05, 8) + 0.8
-					local lastCheck = segStart
-					local checkPos = hrp.Position
-					local lastPos = checkPos
-					local stalledAt = segStart
-					local segDone = false
-					local snapped = false
-					pcall(function() moverNow.Position = curFrom end)
-					while os.clock() - segStart < segDur do
-						if aborted() then
-							cleanup()
-							move.lastStatus = "halted"
-							return false, "halted"
-						end
-						if stopWhen and stopWhen() then
-							cleanup()
-							move.lastStatus = "stopped"
-							return true, "stopped"
-						end
-						if os.clock() - t0 > maxTime then break end
-						-- RAY HUB mover: the AlignPosition target marches ahead at glideSpeed (100–200 is clean)
-						local ahead = curFrom + unit * (glideSpeed * (os.clock() - segStart + 0.1))
-						if (ahead - curFrom).Magnitude > seg then ahead = segGoal end
-						pcall(function() moverNow.Position = ahead end)
-						-- mid-glide snap-back watch: if the server pulls us back, learn and restart from there
-						if os.clock() - lastCheck >= 0.12 then
-							lastCheck = os.clock()
-							local cur = getHRP()
-							if cur then
-								local moved = cur.Position - checkPos
-								if unit.Magnitude > 0.05 and moved.Magnitude > 3 and moved:Dot(unit) < -2 then
-									state.snapBacks = (state.snapBacks or 0) + 1
-									state.turboSpeed = math.max(60, math.floor((tonumber(state.turboSpeed) or 200) * 0.85))
-									state.glideSpeed = math.max(30, math.floor((tonumber(state.glideSpeed) or 100) * 0.9))
-									state.glidePause = math.min(0.25, (tonumber(state.glidePause) or 0.08) + 0.02)
-									move.lastStatus = "snap-back mid-glide → slower"
-									log(("anti-cheat · snapped back mid-glide → glide %d · pause %.2fs"):format(
-										state.turboSpeed, state.glidePause), "amber")
-									curFrom = cur.Position
-									remaining = (goal - curFrom).Magnitude
-									pcall(function() moverNow.Position = curFrom end)
-									snapped = true
-									break
+				local dur = math.clamp(seg / glideSpeed, 0.02, 1.2)
+				local tw = nil
+				pcall(function()
+					tw = TweenService:Create(hrp, TweenInfo.new(dur, Enum.EasingStyle.Linear, Enum.EasingDirection.Out), { CFrame = cf })
+				end)
+				local snapped = false
+				if tw then
+					local okStart = pcall(function() tw:Play() end)
+					if okStart then
+						local segStart = os.clock()
+						local lastCheck = segStart
+						local checkPos = hrp.Position
+						while os.clock() - segStart < dur + 0.3 do
+							if aborted() then
+								pcall(function() tw:Cancel() end)
+								stopMove()
+								move.lastStatus = "halted"
+								return false, "halted"
+							end
+							if stopWhen and stopWhen() then
+								pcall(function() tw:Cancel() end)
+								stopMove()
+								move.lastStatus = "stopped"
+								return true, "stopped"
+							end
+							if os.clock() - t0 > maxTime then break end
+							-- mid-glide snap-back watch: if the server pulls us back, learn and restart from there
+							if os.clock() - lastCheck >= 0.12 then
+								lastCheck = os.clock()
+								local cur = getHRP()
+								if cur then
+									local moved = cur.Position - checkPos
+									if unit.Magnitude > 0.05 and moved.Magnitude > 3 and moved:Dot(unit) < -2 then
+										pcall(function() tw:Cancel() end)
+										state.snapBacks = (state.snapBacks or 0) + 1
+										state.turboSpeed = math.max(60, math.floor((tonumber(state.turboSpeed) or 240) * 0.85))
+										state.glideSpeed = math.max(30, math.floor((tonumber(state.glideSpeed) or 200) * 0.9))
+										state.glidePause = math.min(0.25, (tonumber(state.glidePause) or 0.08) + 0.02)
+										move.lastStatus = "snap-back mid-glide → slower"
+										log(("anti-cheat · snapped back mid-glide → glide %d · pause %.2fs"):format(
+											state.turboSpeed, state.glidePause), "amber")
+										curFrom = cur.Position
+										remaining = (goal - curFrom).Magnitude
+										snapped = true
+										break
+									end
+									checkPos = cur.Position
 								end
-								checkPos = cur.Position
 							end
+							local playing = false
+							pcall(function() playing = tw.PlaybackState == Enum.PlaybackState.Playing end)
+							if not playing then break end
+							if os.clock() - segStart < dur - 0.02 then task.wait(0.02) else task.wait(0.01) end
 						end
-						local cur2 = getHRP()
-						if cur2 then
-							if (cur2.Position - segGoal).Magnitude <= 0.8 then
-								segDone = true
-								break
-							end
-							-- blocked on a prop: hop a little and keep pulling toward the point
-							if (cur2.Position - lastPos).Magnitude > 0.5 then
-								lastPos = cur2.Position
-								stalledAt = os.clock()
-							elseif os.clock() - stalledAt > 0.6 then
-								pcall(function() hum.Jump = true end)
-								stalledAt = os.clock()
-							end
-						end
-						task.wait(0.05)
-					end
-					if not snapped then
-						if segDone then
+						if not snapped then
 							move.hops = move.hops + 1
 							move.clean = move.clean + 1
-							if microStep > 0 and remaining > 0.5 then
-								-- stop-go (only with micro-steps on): zero velocity so per-window distance checks reset
-								local pause = tonumber(state.glidePause) or 0.06
-								if pause > 0 then
-									pcall(function()
-										local h2 = getHum()
-										local r2 = getHRP()
-										if h2 then h2:Move(Vector3.zero, false) end
-										if r2 then r2.AssemblyLinearVelocity = Vector3.zero end
-									end)
-									task.wait(pause)
-								end
+						end
+						if not snapped and microStep > 0 and remaining > 0.5 then
+							-- stop-go (only with micro-steps on): zero velocity so per-window distance checks reset
+							local pause = tonumber(state.glidePause) or 0.06
+							if pause > 0 then
+								pcall(function()
+									local h2 = getHum()
+									local r2 = getHRP()
+									if h2 then h2:Move(Vector3.zero, false) end
+									if r2 then r2.AssemblyLinearVelocity = Vector3.zero end
+								end)
+								task.wait(pause)
 							end
 						end
-						curFrom = segGoal
-						remaining = (goal - curFrom).Magnitude
-						if os.clock() - t0 > maxTime then remaining = 0 end
 					end
 				else
-					-- fallback when AlignPosition cannot be created: tween the CFrame
-					local dur = math.clamp(seg / glideSpeed, 0.04, 1.2)
-					local tw = nil
-					pcall(function()
-						tw = TweenService:Create(hrp, TweenInfo.new(dur, Enum.EasingStyle.Linear, Enum.EasingDirection.Out), { CFrame = cf })
-					end)
-					if tw then
-						local okStart = pcall(function() tw:Play() end)
-						if okStart then
-							local segStart = os.clock()
-							while os.clock() - segStart < dur + 0.3 do
-								if aborted() then
-									pcall(function() tw:Cancel() end)
-									cleanup()
-									move.lastStatus = "halted"
-									return false, "halted"
-								end
-								if stopWhen and stopWhen() then
-									pcall(function() tw:Cancel() end)
-									cleanup()
-									move.lastStatus = "stopped"
-									return true, "stopped"
-								end
-								if os.clock() - t0 > maxTime then break end
-								local playing = false
-								pcall(function() playing = tw.PlaybackState == Enum.PlaybackState.Playing end)
-								if not playing then break end
-								task.wait(0.02)
-							end
-							move.hops = move.hops + 1
-							move.clean = move.clean + 1
-						end
-					else
-						pcall(function() hrp.CFrame = cf end)
-					end
+					pcall(function() hrp.CFrame = cf end)
+				end
+				if not snapped then
 					curFrom = segGoal
 					remaining = (goal - curFrom).Magnitude
 				end
 				if aborted() then
-					cleanup()
+					stopMove()
 					move.lastStatus = "halted"
 					return false, "halted"
 				end
 				if stopWhen and stopWhen() then
-					cleanup()
+					stopMove()
 					move.lastStatus = "stopped"
 					return true, "stopped"
 				end
 			end
 		end
 		if os.clock() - t0 > maxTime then
-			cleanup()
+			stopMove()
 			move.lastStatus = "timeout"
 			return false, "timeout"
 		end
 	end
-	cleanup()
+	stopMove()
 	-- snap-back check: if the server pulled us back, learn the sweet-spot speed and slow down
 	if not aborted() and not (stopWhen and stopWhen()) then
 		local pBefore = getHRP() and getHRP().Position or nil
@@ -1484,14 +1372,14 @@ local function travelTo(target, opts)
 			local pulled = (pAfter - pBefore).Magnitude
 			if pulled > 6 and (pAfter - target).Magnitude > 5 then
 				state.snapBacks = (state.snapBacks or 0) + 1
-				state.glideSpeed = math.max(30, math.floor((tonumber(state.glideSpeed) or 100) * 0.8))
-				state.turboSpeed = math.max(60, math.floor((tonumber(state.turboSpeed) or 200) * 0.8))
+				state.glideSpeed = math.max(30, math.floor((tonumber(state.glideSpeed) or 200) * 0.8))
+				state.turboSpeed = math.max(60, math.floor((tonumber(state.turboSpeed) or 240) * 0.8))
 				state.glidePause = math.min(0.25, (tonumber(state.glidePause) or 0.06) + 0.03)
 				log(("anti-cheat · snap-back %s studs → glide %d · pause %.2fs"):format(
 					fmt(pulled), state.turboSpeed, state.glidePause), "amber")
 			elseif state.turboOn then
-				-- no snap-back: edge the sweet spot up a little (AlignPosition got pulled back at 320)
-				state.turboSpeed = math.min(240, (tonumber(state.turboSpeed) or 200) + 6)
+				-- no snap-back: edge the sweet spot up a little (a CFrame glide got pulled back at 320)
+				state.turboSpeed = math.min(240, (tonumber(state.turboSpeed) or 240) + 6)
 			end
 		end
 	end
@@ -4433,7 +4321,7 @@ local stealDefs = {
 	},
 	{
 		key = "turbo", title = "Turbo speed bypass",
-		sub = "AlignPosition glide 200 (the mover the game lets through) + sethiddenproperty WalkSpeed 60 · learns the sweet spot from snap-backs (slows down, edges back up)",
+		sub = "CFrame glide 240 (the speed the server lets through) + sethiddenproperty WalkSpeed 60 · learns the sweet spot from snap-backs (slows down, edges back up)",
 		get = function() return state.turboOn == true end,
 		set = function(v)
 			state.turboOn = v
