@@ -4,6 +4,8 @@
 	Run: loadstring(game:HttpGet("https://raw.githubusercontent.com/kendrickfesser-eng/PackSteal-AI-Engine/main/BypassScanner.lua"))()
 
 	What it does for 90 seconds:
+	  • self test (no walking needed): moves your character itself — walk ladder 16→180 and
+	    tween ladder 40→360 — and reports the highest speed each one passes without a snap-back
 	  • records every remote call (FireServer / InvokeServer) and every server->client call
 	  • samples your character every 0.05s and flags snap-backs (any sudden position jump)
 	  • flags WalkSpeed / JumpPower / HipHeight / Humanoid state changes the game makes
@@ -343,6 +345,116 @@ local function scanScripts()
 	return hits, unreadable, #scripts
 end
 
+-- ---- self test: it moves the character itself, so you do not have to walk ----------
+local selfResults = {}
+local selfBestWalk, selfBestTween = nil, nil
+
+local function pickFreeDir(ch, hrp)
+	local best, bestD = Vector3.new(1, 0, 0), -1
+	pcall(function()
+		local rp = RaycastParams.new()
+		rp.FilterType = Enum.RaycastFilterType.Exclude
+		rp.FilterDescendantsInstances = { ch }
+		for _, d in ipairs({
+			Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0), Vector3.new(0, 0, 1), Vector3.new(0, 0, -1),
+			Vector3.new(0.7, 0, 0.7), Vector3.new(-0.7, 0, -0.7),
+		}) do
+			local hit = nil
+			pcall(function() hit = workspace:Raycast(hrp.Position + Vector3.new(0, 3, 0), d * 90, rp) end)
+			local free = hit and (hit.Position - hrp.Position).Magnitude or 90
+			if free > bestD then bestD, best = free, d:Unit end
+		end
+	end)
+	return best
+end
+
+local function selfTest()
+	local ch, hrp, hum = getChar()
+	local function put(s)
+		selfResults[#selfResults + 1] = s
+		pcall(function() (GENV.print or print)(s) end)
+	end
+	if not (hrp and hum) then
+		put("[self] no character — self test skipped")
+		return
+	end
+	local startCF = hrp.CFrame
+	local origWS = tonumber(hum.WalkSpeed) or 16
+	local dir = pickFreeDir(ch, hrp)
+	put(("[self] self test · free direction %.2f, %.2f · start WalkSpeed %s"):format(dir.X, dir.Z, tostring(origWS)))
+	-- TEST A: real walking at growing WalkSpeed values (Humanoid:MoveTo, no input from you)
+	for _, sp in ipairs({ 16, 24, 32, 48, 64, 96, 128, 180 }) do
+		if not running then break end
+		pcall(function() hrp.CFrame = startCF; hrp.AssemblyLinearVelocity = Vector3.zero end)
+		task.wait(0.25)
+		local before = hrp.Position
+		pcall(function() hum.WalkSpeed = sp end)
+		local goal = before + dir * sp * 1.6
+		local t0 = os.clock()
+		local last = before
+		local jumpedBack = false
+		while os.clock() - t0 < 1.2 and running do
+			pcall(function() hum:MoveTo(goal) end)
+			task.wait(0.05)
+			local cur = getHRP()
+			if cur then
+				local moved = cur.Position - last
+				if moved.Magnitude > CONFIG.SnapJumpStuds then
+					jumpedBack = true
+				end
+				if moved:Dot(dir) < -4 then jumpedBack = true end
+				last = cur.Position
+			end
+		end
+		local after = getHRP() and getHRP().Position or before
+		local movedDist = (after - before).Magnitude
+		local expected = sp * 1.2
+		local okMove = movedDist >= expected * 0.55 and not jumpedBack
+		if okMove then selfBestWalk = sp end
+		put(("[self] walk speed %-4d → moved %5.1f / %5.1f studs · %s%s"):format(
+			sp, movedDist, expected, okMove and "OK" or "SNAP", jumpedBack and " (jump back seen)" or ""))
+		task.wait(0.3)
+	end
+	-- TEST B: tween burst (short CFrame steps in the air, no walking at all)
+	for _, sp in ipairs({ 40, 80, 120, 180, 260, 360 }) do
+		if not running then break end
+		pcall(function() hum.WalkSpeed = 0 end)
+		pcall(function() hrp.CFrame = startCF; hrp.AssemblyLinearVelocity = Vector3.zero end)
+		task.wait(0.25)
+		local before = hrp.Position
+		local goalPos = before
+		local stepDist = sp * 0.05
+		local t0 = os.clock()
+		local pulled = false
+		while os.clock() - t0 < 1.2 and running do
+			goalPos = goalPos + dir * stepDist
+			pcall(function() hrp.CFrame = CFrame.lookAt(goalPos, goalPos + dir) end)
+			task.wait(0.05)
+			local cur = getHRP()
+			if cur then
+				local off = cur.Position - goalPos
+				if off.Magnitude > 8 and off:Dot(dir) < -4 then pulled = true end
+			end
+		end
+		local after = getHRP() and getHRP().Position or before
+		local movedDist = (after - before).Magnitude
+		local expected = sp * 1.2
+		local okMove = movedDist >= expected * 0.6 and not pulled
+		if okMove then selfBestTween = sp end
+		put(("[self] tween speed %-4d → moved %5.1f / %5.1f studs · %s%s"):format(
+			sp, movedDist, expected, okMove and "OK" or "SNAP", pulled and " (pulled back)" or ""))
+		task.wait(0.3)
+	end
+	pcall(function() hum.WalkSpeed = origWS end)
+	pcall(function() hrp.CFrame = startCF; hrp.AssemblyLinearVelocity = Vector3.zero end)
+	pcall(function()
+		hum:Move(Vector3.zero, false)
+		hum:MoveTo(startCF.Position)
+	end)
+	put(("[self] restored · WalkSpeed %s · back to the start · best walk %s · best tween %s"):format(
+		tostring(origWS), tostring(selfBestWalk or "none"), tostring(selfBestTween or "none")))
+end
+
 -- ---- start -----------------------------------------------------------------------
 collectRemotes()
 hookRemotes()
@@ -361,6 +473,18 @@ local loopThread = coroutine.create(function()
 	end
 end)
 task.spawn(loopThread)
+
+-- the self test runs by itself (it moves the character), so you do not have to walk
+task.spawn(function()
+	task.wait(1.5)
+	if running then
+		local ok, err = pcall(selfTest)
+		if not ok then
+			selfResults[#selfResults + 1] = "self test error: " .. tostring(err)
+			pcall(function() (GENV.print or print)("[self] self test error: " .. tostring(err)) end)
+		end
+	end
+end)
 
 -- ---- report ----------------------------------------------------------------------
 report = function()
@@ -420,6 +544,12 @@ report = function()
 		add(("  +%6.2fs %-5s %s%s"):format(e.t - t, e.kind, e.text, extra))
 	end
 	if #events == 0 then add("  (no jumps or speed changes seen)") end
+	add("")
+	add("--- SELF TEST (the scanner moved the character itself) ---")
+	for _, l in ipairs(selfResults) do add("  " .. l) end
+	if #selfResults == 0 then add("  (not run yet)") end
+	add(("  sweet spot: walk ≤ %s · tween ≤ %s"):format(
+		tostring(selfBestWalk or "none"), tostring(selfBestTween or "none")))
 	add("")
 	add("--- SERVER → CLIENT CALLS ---")
 	for _, c in ipairs(incoming) do
