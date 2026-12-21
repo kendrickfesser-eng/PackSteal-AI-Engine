@@ -2220,6 +2220,7 @@ runScriptFromUrl = function(url, label)
 		loadState.busy = false
 		loadState.count = loadState.count + 1
 		setLoadStatus("running " .. clip(label, 40) .. "…", "green")
+		if type(GENV) == "table" then GENV.TFS_HOST = nil end
 		local ok, runErr = pcall(fn)
 		if ok then
 			setLoadStatus("loaded · " .. clip(label, 42), "green")
@@ -2462,7 +2463,7 @@ local function buildUI()
 			Size = UDim2.fromOffset(def.w, 26),
 			BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false,
 			BackgroundColor3 = COLOR.raised,
-			Font = Enum.Font.GothamSemibold, TextSize = 10,
+			Font = Enum.Font.GothamSemibold, TextSize = 9,
 			Text = def.label, TextColor3 = COLOR.muted,
 		})
 		corner(btn, 6)
@@ -3060,6 +3061,15 @@ local function boot()
 
 		setStatus("READY", "green")
 		log(("TFS tab ready · %d remotes found"):format(#(ui.remotes or {})), "green")
+		if type(HOST) == "table" then
+			HOST.stop = function()
+				for _, a in ipairs(autoOrder) do
+					a.on = false
+					a.busy = false
+				end
+				ui.gui = nil
+			end
+		end
 		return
 	end
 

@@ -2220,7 +2220,10 @@ local function destroyHub()
 		spy.restore = nil
 		spy.active = false
 	end
-	if ui.tfsHost and GENV.TFS_HOST == ui.tfsHost then GENV.TFS_HOST = nil end
+	if ui.tfsHost then
+		if type(ui.tfsHost.stop) == "function" then pcall(ui.tfsHost.stop) end
+		if GENV.TFS_HOST == ui.tfsHost then GENV.TFS_HOST = nil end
+	end
 	for _, conn in ipairs(connections) do
 		pcall(function() conn:Disconnect() end)
 	end
