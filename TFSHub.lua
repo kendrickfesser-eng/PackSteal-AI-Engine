@@ -2250,6 +2250,7 @@ local function buildUI()
 		{ key = "data", label = "DATA", x = 222, w = 42 },
 	}
 	for _, def in ipairs(tabDefs) do
+		local key = def.key
 		local btn = new("TextButton", {
 			Parent = topbar,
 			Position = UDim2.fromOffset(def.x, 7),
@@ -2260,8 +2261,8 @@ local function buildUI()
 			Text = def.label, TextColor3 = COLOR.muted,
 		})
 		corner(btn, 6)
-		btn.Activated:Connect(function() setTab(def.key) end)
-		ui.tabs[def.key] = { btn = btn }
+		btn.Activated:Connect(function() setTab(key) end)
+		ui.tabs[key] = { btn = btn }
 	end
 
 	local statusPill = new("TextLabel", {
