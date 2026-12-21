@@ -2220,6 +2220,7 @@ local function destroyHub()
 		spy.restore = nil
 		spy.active = false
 	end
+	if ui.tfsHost and GENV.TFS_HOST == ui.tfsHost then GENV.TFS_HOST = nil end
 	for _, conn in ipairs(connections) do
 		pcall(function() conn:Disconnect() end)
 	end
@@ -3895,23 +3896,88 @@ local function runColdScan(scan, log)
 	if ui.tab == "send" then renderSend() end
 end
 
+-- ---- TFS tab (TFSHub.lua mounts into this slot on first open) ---------------
+ui.tfsUrl = "https://raw.githubusercontent.com/kendrickfesser-eng/PackSteal-AI-Engine/main/TFSHub.lua"
+
+ui.fetchTfs = function()
+	local ok, body = pcall(function() return game:HttpGet(ui.tfsUrl, true) end)
+	if ok and type(body) == "string" and #body > 0 then return body end
+	if type(request) == "function" then
+		local okR, res = pcall(request, { Url = ui.tfsUrl, Method = "GET" })
+		if okR and type(res) == "table" and type(res.Body) == "string" and #res.Body > 0 then return res.Body end
+	end
+	if syn and syn.request then
+		local okS, res = pcall(syn.request, { Url = ui.tfsUrl, Method = "GET" })
+		if okS and type(res) == "table" and type(res.Body) == "string" and #res.Body > 0 then return res.Body end
+	end
+	return nil
+end
+
+ui.loadTfs = function()
+	if ui.tfsMounted or ui.tfsLoading or not ui.tfsHost then return end
+	ui.tfsLoading = true
+	if ui.tfsNote then
+		ui.tfsNote.Visible = true
+		ui.tfsNote.Text = "loading TFS hub…"
+		ui.tfsNote.TextColor3 = COLOR.muted
+	end
+	GENV.TFS_HOST = ui.tfsHost
+	local ok, err = pcall(function()
+		local src = ui.fetchTfs()
+		if type(src) ~= "string" or #src == 0 then error("download failed") end
+		local fn, compileErr = loadstring(src, "TFSHub.lua")
+		if not fn then error("compile error: " .. tostring(compileErr)) end
+		fn()
+	end)
+	ui.tfsLoading = false
+	if not ok then
+		if GENV.TFS_HOST == ui.tfsHost then GENV.TFS_HOST = nil end
+		if ui.tfsNote then
+			ui.tfsNote.Visible = true
+			ui.tfsNote.Text = "TFS hub could not load — " .. tostring(err) .. " — tap TFS to retry"
+			ui.tfsNote.TextColor3 = COLOR.amber
+		end
+		log("TFS tab failed · " .. tostring(err), "red")
+		return
+	end
+	if ui.tfsNote and not ui.tfsMounted then
+		ui.tfsNote.Visible = true
+		ui.tfsNote.Text = "TFS hub loaded no view — tap TFS to retry"
+		ui.tfsNote.TextColor3 = COLOR.amber
+	end
+end
+
 setTab = function(tab)
 	ui.tab = tab
 	local isSend = tab == "send"
 	local isBypass = tab == "bypass"
+	local isTfs = tab == "tfs"
 	for key, wrap in pairs(ui.tabs or {}) do
 		local on = key == tab
 		wrap.btn.BackgroundTransparency = on and 0 or 1
 		wrap.btn.TextColor3 = on and COLOR.cyan or COLOR.muted
 	end
 	if ui.sheet and ui.sheet.Visible then closeSheet() end
-	if ui.chipRow then ui.chipRow.Visible = (not isSend) and (not isBypass) end
-	if ui.rescanBtn then ui.rescanBtn.Visible = (not isSend) and (not isBypass) end
-	if ui.stats then ui.stats.Visible = (not isSend) and (not isBypass) end
-	if ui.listView then ui.listView.Visible = (not isSend) and (not isBypass) end
-	if ui.emptyLabel and (isSend or isBypass) then ui.emptyLabel.Visible = false end
+	if ui.chipRow then ui.chipRow.Visible = (not isSend) and (not isBypass) and (not isTfs) end
+	if ui.rescanBtn then ui.rescanBtn.Visible = (not isSend) and (not isBypass) and (not isTfs) end
+	if ui.stats then ui.stats.Visible = (not isSend) and (not isBypass) and (not isTfs) end
+	if ui.listView then ui.listView.Visible = (not isSend) and (not isBypass) and (not isTfs) end
+	if ui.emptyLabel and (isSend or isBypass or isTfs) then ui.emptyLabel.Visible = false end
+	if ui.consoleFrame then ui.consoleFrame.Visible = not isTfs end
 	if ui.sendView then ui.sendView.Visible = isSend end
 	if ui.bypassView then ui.bypassView.Visible = isBypass end
+	if ui.tfsSlot then ui.tfsSlot.Visible = isTfs end
+	if isTfs then
+		if ui.tfsView and ui.tfsView.Parent ~= nil then
+			ui.tfsSlot.Visible = true
+			if ui.tfsNote then ui.tfsNote.Visible = false end
+		else
+			ui.tfsView = nil
+			ui.tfsMounted = false
+			ui.loadTfs()
+		end
+		return
+	end
 	if isSend then
 		renderSend()
 	elseif isBypass then
@@ -4098,23 +4164,25 @@ local function buildUI()
 
 	ui.tabs = {}
 	local tabDefs = {
-		{ key = "scanner", label = "SCANNER", x = 74, w = 70 },
-		{ key = "bypass", label = "BYPASS", x = 148, w = 64 },
-		{ key = "send", label = "SEND", x = 216, w = 48 },
+		{ key = "scanner", label = "SCANNER", x = 72, w = 58 },
+		{ key = "bypass", label = "BYPASS", x = 132, w = 52 },
+		{ key = "send", label = "SEND", x = 186, w = 36 },
+		{ key = "tfs", label = "TFS", x = 224, w = 32 },
 	}
 	for _, def in ipairs(tabDefs) do
+		local key = def.key
 		local btn = new("TextButton", {
 			Parent = topbar,
 			Position = UDim2.fromOffset(def.x, 7),
 			Size = UDim2.fromOffset(def.w, 26),
 			BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false,
 			BackgroundColor3 = COLOR.raised,
-			Font = Enum.Font.GothamSemibold, TextSize = 10,
+			Font = Enum.Font.GothamSemibold, TextSize = 9,
 			Text = def.label, TextColor3 = COLOR.muted,
 		})
 		corner(btn, 6)
-		btn.Activated:Connect(function() setTab(def.key) end)
-		ui.tabs[def.key] = { btn = btn }
+		btn.Activated:Connect(function() setTab(key) end)
+		ui.tabs[key] = { btn = btn }
 	end
 
 	local statusPill = new("TextLabel", {
@@ -4460,6 +4528,7 @@ local function buildUI()
 	})
 	corner(console, 10)
 	stroke(console, COLOR.line, 1)
+	ui.consoleFrame = console
 
 	local liveDot = new("Frame", {
 		Parent = console, BackgroundTransparency = 0, BorderSizePixel = 0,
@@ -4701,6 +4770,34 @@ local function buildUI()
 		TextTruncate = Enum.TextTruncate.AtEnd,
 		TextColor3 = COLOR.dim,
 	})
+
+	-- TFS tab slot: TFSHub.lua mounts its views here on the first TFS open ------
+	local tfsSlot = new("Frame", {
+		Parent = root, Name = "TfsSlot", Visible = false,
+		Position = UDim2.fromOffset(0, TOP_H + 1),
+		Size = UDim2.fromOffset(BASE_W, BASE_H - TOP_H - 1),
+		BackgroundTransparency = 1, BorderSizePixel = 0,
+		ClipsDescendants = true,
+	})
+	ui.tfsSlot = tfsSlot
+	ui.tfsNote = new("TextLabel", {
+		Parent = tfsSlot, BackgroundTransparency = 1, Visible = false,
+		Position = UDim2.fromOffset(20, 140),
+		Size = UDim2.fromOffset(BASE_W - 40, 70),
+		Font = Enum.Font.Gotham, TextSize = 13, TextWrapped = true,
+		Text = "", TextXAlignment = Enum.TextXAlignment.Center,
+		TextColor3 = COLOR.muted,
+	})
+	ui.tfsHost = {
+		slot = tfsSlot,
+		root = root,
+		mounted = function(container)
+			ui.tfsView = container
+			ui.tfsMounted = true
+			ui.tfsLoading = false
+			if ui.tfsNote then ui.tfsNote.Visible = false end
+		end,
+	}
 
 	setTab("scanner")
 	refreshSpyButton()

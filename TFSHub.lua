@@ -56,16 +56,36 @@ local BASE_W = 420
 local BASE_H = 440
 local TOP_H = 40
 local FOOT = 8
-local BODY_Y = TOP_H + 6              -- 46
 local LOG_H = 24
-local LOG_Y = BASE_H - FOOT - LOG_H    -- 408
-local BODY_H = LOG_Y - BODY_Y - 4      -- 358
 local HEAD_H = 28
-local LIST_Y = BODY_Y + HEAD_H         -- 74
-local LIST_H = BODY_H - HEAD_H         -- 330
 local CARD_W = 400
 local ARGS_FILE = "tfs_hub_args.txt"
 local GENV_KEY = "TFS"
+
+-- Embedded mode: VPZ HUB (ScriptHub.lua) hosts this hub as its TFS tab.
+-- It hands over getgenv().TFS_HOST = { slot = <frame>, root = <vpz window>, mounted = fn }.
+-- Then this file mounts inside that slot (420x399 under the scanner's top bar)
+-- with a sub-tab row (AUTO · REMOTES · UI · DATA · LOAD) instead of opening a
+-- second window. Standalone it stays its own 420x440 window.
+local HOST = nil
+do
+	local env = nil
+	if type(getgenv) == "function" then
+		local ok, got = pcall(getgenv)
+		if ok and type(got) == "table" then env = got end
+	end
+	if env == nil then env = _G end
+	if type(env.TFS_HOST) == "table" then HOST = env.TFS_HOST end
+end
+local EMBED = HOST ~= nil
+
+local BODY_Y = EMBED and 33 or (TOP_H + 6)             -- 33 embedded · 46 standalone
+local LOG_Y = EMBED and 367 or (BASE_H - FOOT - LOG_H) -- 367 embedded · 408 standalone
+local BODY_H = LOG_Y - BODY_Y - 4                      -- 330 embedded · 358 standalone
+local LIST_Y = BODY_Y + HEAD_H
+local LIST_H = BODY_H - HEAD_H                         -- 302 embedded · 330 standalone
+local SHEET_Y = EMBED and 0 or (TOP_H + 1)
+local SHEET_H_OFF = EMBED and 0 or -(TOP_H + 1)
 
 -- ============================================================
 -- 2. ENVIRONMENT — executor-safe helpers
@@ -1069,7 +1089,7 @@ end
 
 local function startAutoScheduler()
 	task.spawn(function()
-		while ui.gui ~= nil do
+		while ui.gui ~= nil and ui.gui.Parent ~= nil do
 			local now = os.clock()
 			for _, a in ipairs(autoOrder) do
 				if a.on and not a.busy and now >= (a.due or 0) then
@@ -1212,6 +1232,8 @@ local ensureData
 local renderAuto
 local renderRemotes
 local renderButtons
+local renderLoad
+local runScriptFromUrl
 local refreshAutoRow
 local refreshRemotesHead
 local refreshButtonsHead
@@ -2117,6 +2139,7 @@ setTab = function(key)
 	if ui.remotesView then ui.remotesView.Visible = key == "remotes" end
 	if ui.guiView then ui.guiView.Visible = key == "ui" end
 	if ui.dataView then ui.dataView.Visible = key == "data" end
+	if ui.loadView then ui.loadView.Visible = key == "load" end
 	if ui.sheet and ui.sheet.Visible then closeSheet() end
 	if key == "auto" then renderAuto() end
 	if key == "remotes" then renderRemotes() end
@@ -2125,6 +2148,147 @@ setTab = function(key)
 		ensureData()
 		refreshData()
 	end
+	if key == "load" then renderLoad() end
+end
+
+-- ---- LOAD tab — run the scripts we built (or any URL) ------------------------
+local RAW_BASE = "https://raw.githubusercontent.com/kendrickfesser-eng/PackSteal-AI-Engine/main/"
+local BUILT_SCRIPTS = {
+	{ file = "TFSHub.lua", name = "TFS HUB", note = "TFS automation + remote / UI / data hub (own window)" },
+	{ file = "ScriptHub.lua", name = "VPZ HUB", note = "this scanner hub — reload it from the repo" },
+	{ file = "Hub.lua", name = "ANIME PACK HUB", note = "PackAI loader + Rayfield Steal window" },
+	{ file = "MovementScanner.lua", name = "MOVEMENT SCANNER", note = "tests ~34 movement methods for anti-cheat snaps" },
+	{ file = "OverflowCrack.lua", name = "OVERFLOW.CX", note = "flowauth loader wrapper (patched)" },
+}
+
+local loadState = { busy = false, count = 0 }
+
+local function httpGetText(url)
+	local ok, body = pcall(function() return game:HttpGet(url, true) end)
+	if ok and type(body) == "string" and #body > 0 then return body end
+	local req = getFn("request")
+	if req then
+		local okR, res = pcall(req, { Url = url, Method = "GET" })
+		if okR and type(res) == "table" and type(res.Body) == "string" and #res.Body > 0 then return res.Body end
+	end
+	if type(http) == "table" and type(http.request) == "function" then
+		local okH, res = pcall(http.request, { Url = url, Method = "GET" })
+		if okH and type(res) == "table" and type(res.Body) == "string" and #res.Body > 0 then return res.Body end
+	end
+	return nil
+end
+
+local function setLoadStatus(text, tone)
+	if not ui.loadStatus then return end
+	ui.loadStatus.Text = tostring(text or "")
+	ui.loadStatus.TextColor3 = COLOR[tone or "muted"] or COLOR.muted
+end
+
+runScriptFromUrl = function(url, label)
+	url = tostring(url or ""):gsub("%s+$", "")
+	label = tostring(label or url)
+	if url == "" then
+		setLoadStatus("paste a script URL first", "amber")
+		return
+	end
+	if loadState.busy then
+		setLoadStatus("already loading — wait a moment", "amber")
+		return
+	end
+	if not (url:sub(1, 8) == "https://" or url:sub(1, 7) == "http://") then
+		setLoadStatus("URL must start with https://", "amber")
+		return
+	end
+	loadState.busy = true
+	setLoadStatus("loading " .. clip(label, 40) .. "…", "amber")
+	log("load · " .. clip(label, 48) .. " · " .. clip(url, 52), "cyan")
+	task.spawn(function()
+		local src = httpGetText(url)
+		if type(src) ~= "string" or #src == 0 then
+			loadState.busy = false
+			setLoadStatus("download failed · " .. clip(label, 36), "red")
+			log("load failed · " .. clip(label, 48), "red")
+			return
+		end
+		local fn, err = loadstring(src, label)
+		if not fn then
+			loadState.busy = false
+			setLoadStatus("compile error · " .. clip(err, 48), "red")
+			log("compile error · " .. clip(label, 30) .. " · " .. clip(err, 50), "red")
+			return
+		end
+		loadState.busy = false
+		loadState.count = loadState.count + 1
+		setLoadStatus("running " .. clip(label, 40) .. "…", "green")
+		local ok, runErr = pcall(fn)
+		if ok then
+			setLoadStatus("loaded · " .. clip(label, 42), "green")
+			log("loaded · " .. clip(label, 48), "green")
+		else
+			setLoadStatus("runtime error · " .. clip(runErr, 44), "red")
+			log("runtime error · " .. clip(label, 30) .. " · " .. clip(runErr, 50), "red")
+		end
+	end)
+end
+
+local function loadBuilt(entry)
+	if not entry then return end
+	runScriptFromUrl(RAW_BASE .. tostring(entry.file), tostring(entry.name))
+end
+
+renderLoad = function()
+	if not ui.loadList then return end
+	if ui.loadBuiltDone then return end
+	ui.loadBuiltDone = true
+	for index, entry in ipairs(BUILT_SCRIPTS) do
+		local card = new("TextButton", {
+			Parent = ui.loadList, Name = "Card", LayoutOrder = index,
+			Size = UDim2.fromOffset(CARD_W, 50),
+			BackgroundTransparency = 0, BorderSizePixel = 0,
+			BackgroundColor3 = COLOR.surface, AutoButtonColor = false, Text = "",
+		})
+		corner(card, 8)
+		stroke(card, COLOR.line, 1)
+
+		new("TextLabel", {
+			Parent = card, BackgroundTransparency = 1,
+			Position = UDim2.fromOffset(12, 6),
+			Size = UDim2.fromOffset(300, 17),
+			Font = Enum.Font.GothamSemibold, TextSize = 13,
+			Text = tostring(entry.name), TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			TextColor3 = COLOR.text,
+		})
+		new("TextLabel", {
+			Parent = card, BackgroundTransparency = 1,
+			Position = UDim2.fromOffset(12, 26),
+			Size = UDim2.fromOffset(CARD_W - 84, 13),
+			Font = Enum.Font.Code, TextSize = 10,
+			Text = tostring(entry.file) .. " · " .. tostring(entry.note),
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			TextColor3 = COLOR.muted,
+		})
+		local badge = new("TextLabel", {
+			Parent = card,
+			AnchorPoint = Vector2.new(1, 0.5),
+			Position = UDim2.new(1, -10, 0.5, 0),
+			Size = UDim2.fromOffset(52, 22),
+			BackgroundTransparency = 0, BorderSizePixel = 0,
+			BackgroundColor3 = COLOR.raised,
+			Font = Enum.Font.GothamBold, TextSize = 9, Text = "LOAD",
+			TextColor3 = COLOR.cyan,
+		})
+		corner(badge, 6)
+		stroke(badge, COLOR.line, 1)
+
+		card.Activated:Connect(function()
+			loadBuilt(entry)
+		end)
+		card.MouseEnter:Connect(function() card.BackgroundColor3 = COLOR.raised end)
+		card.MouseLeave:Connect(function() card.BackgroundColor3 = COLOR.surface end)
+	end
+	if ui.updateLoadCanvas then task.defer(ui.updateLoadCanvas) end
 end
 
 local function fitWindow()
@@ -2151,109 +2315,150 @@ local function setWindowVisible(v)
 end
 
 local function buildUI()
-	local gui = new("ScreenGui")
-	gui.Name = "TFSHub"
-	gui.ResetOnSpawn = false
-	gui.IgnoreGuiInset = true
-	gui.DisplayOrder = 1000001
+	local root, gui, topbar
+	if EMBED then
+		-- hosted as the TFS tab of VPZ HUB: fill the slot under its top bar -------
+		root = new("Frame", {
+			Parent = HOST.slot or HOST.root, Name = "TfsView",
+			Position = UDim2.fromOffset(0, 0),
+			Size = UDim2.fromOffset(BASE_W, BASE_H - TOP_H - 1),
+			BackgroundTransparency = 1, BorderSizePixel = 0,
+			ClipsDescendants = true,
+		})
+		ui.root = root
+		ui.gui = root
 
-	pcall(function() if syn and syn.protect_gui then syn.protect_gui(gui) end end)
-	pcall(function() if protect_gui then protect_gui(gui) end end)
+		topbar = new("Frame", {
+			Parent = root, BackgroundTransparency = 1,
+			Position = UDim2.fromOffset(0, 0),
+			Size = UDim2.fromOffset(BASE_W, 33),
+		})
+		ui.topbar = topbar
 
-	local parented = false
-	if type(gethui) == "function" then
-		local ok, hui = pcall(gethui)
-		if ok and hui then
-			gui.Parent = hui
-			parented = true
+		new("Frame", {
+			Parent = root, BackgroundTransparency = 0, BorderSizePixel = 0,
+			Position = UDim2.fromOffset(0, 32),
+			Size = UDim2.new(1, 0, 0, 1),
+			BackgroundColor3 = COLOR.line,
+		})
+	else
+		gui = new("ScreenGui")
+		gui.Name = "TFSHub"
+		gui.ResetOnSpawn = false
+		gui.IgnoreGuiInset = true
+		gui.DisplayOrder = 1000001
+
+		pcall(function() if syn and syn.protect_gui then syn.protect_gui(gui) end end)
+		pcall(function() if protect_gui then protect_gui(gui) end end)
+
+		local parented = false
+		if type(gethui) == "function" then
+			local ok, hui = pcall(gethui)
+			if ok and hui then
+				gui.Parent = hui
+				parented = true
+			end
 		end
-	end
-	if not parented then
-		local ok = pcall(function() gui.Parent = service("CoreGui") end)
-		if not ok or gui.Parent == nil then
-			gui.Parent = LP:WaitForChild("PlayerGui")
+		if not parented then
+			local ok = pcall(function() gui.Parent = service("CoreGui") end)
+			if not ok or gui.Parent == nil then
+				gui.Parent = LP:WaitForChild("PlayerGui")
+			end
 		end
+		ui.gui = gui
+
+		-- bubble (shown while minimized; tap to bring the window back) ----------
+		local bubble = new("TextButton", {
+			Parent = gui, Name = "TFSBubble",
+			AnchorPoint = Vector2.new(0, 0.5),
+			Position = UDim2.new(0, 8, 0.5, 0),
+			Size = UDim2.fromOffset(52, 52),
+			BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+			BackgroundColor3 = COLOR.panel,
+			Font = Enum.Font.Code, TextSize = 14, Text = "TFS",
+			TextColor3 = COLOR.accent,
+			Visible = false,
+		})
+		corner(bubble, 14)
+		stroke(bubble, COLOR.accent, 1)
+		bubble.Activated:Connect(function() setWindowVisible(true) end)
+		ui.bubble = bubble
+
+		-- window ----------------------------------------------------------------
+		root = new("Frame", {
+			Parent = gui, Name = "Window",
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.new(0.5, 0, 0.5, 0),
+			Size = UDim2.fromOffset(BASE_W, BASE_H),
+			BackgroundColor3 = COLOR.bg,
+			BorderSizePixel = 0,
+			ClipsDescendants = true,
+		})
+		corner(root, 12)
+		stroke(root, COLOR.line, 1)
+		ui.root = root
+
+		local scale = new("UIScale", { Parent = root, Scale = 1 })
+		ui.scale = scale
+
+		-- top bar ----------------------------------------------------------------
+		topbar = new("Frame", {
+			Parent = root, BackgroundTransparency = 1,
+			Position = UDim2.new(0, 0, 0, 0),
+			Size = UDim2.new(1, 0, 0, TOP_H),
+		})
+		ui.topbar = topbar
+
+		topbar.InputBegan:Connect(function(input)
+			if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+			dragging = true
+			dragStart = input.Position
+			dragOrigin = root.Position
+		end)
+
+		new("TextLabel", {
+			Parent = topbar, BackgroundTransparency = 1,
+			Position = UDim2.fromOffset(10, 7),
+			Size = UDim2.fromOffset(42, 24),
+			Font = Enum.Font.Code, TextSize = 16, Text = "TFS",
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextColor3 = COLOR.accent,
+		})
+		new("TextLabel", {
+			Parent = topbar, BackgroundTransparency = 1,
+			Position = UDim2.fromOffset(46, 13),
+			Size = UDim2.fromOffset(24, 16),
+			Font = Enum.Font.Code, TextSize = 9, Text = "HUB",
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextColor3 = COLOR.dim,
+		})
 	end
-	ui.gui = gui
-
-	-- bubble (shown while minimized; tap to bring the window back) --------------
-	local bubble = new("TextButton", {
-		Parent = gui, Name = "TFSBubble",
-		AnchorPoint = Vector2.new(0, 0.5),
-		Position = UDim2.new(0, 8, 0.5, 0),
-		Size = UDim2.fromOffset(52, 52),
-		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
-		BackgroundColor3 = COLOR.panel,
-		Font = Enum.Font.Code, TextSize = 14, Text = "TFS",
-		TextColor3 = COLOR.accent,
-		Visible = false,
-	})
-	corner(bubble, 14)
-	stroke(bubble, COLOR.accent, 1)
-	bubble.Activated:Connect(function() setWindowVisible(true) end)
-	ui.bubble = bubble
-
-	-- window --------------------------------------------------------------------
-	local root = new("Frame", {
-		Parent = gui, Name = "Window",
-		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.new(0.5, 0, 0.5, 0),
-		Size = UDim2.fromOffset(BASE_W, BASE_H),
-		BackgroundColor3 = COLOR.bg,
-		BorderSizePixel = 0,
-		ClipsDescendants = true,
-	})
-	corner(root, 12)
-	stroke(root, COLOR.line, 1)
-	ui.root = root
-
-	local scale = new("UIScale", { Parent = root, Scale = 1 })
-	ui.scale = scale
-
-	-- top bar -------------------------------------------------------------------
-	local topbar = new("Frame", {
-		Parent = root, BackgroundTransparency = 1,
-		Position = UDim2.new(0, 0, 0, 0),
-		Size = UDim2.new(1, 0, 0, TOP_H),
-	})
-	ui.topbar = topbar
-
-	topbar.InputBegan:Connect(function(input)
-		if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
-		dragging = true
-		dragStart = input.Position
-		dragOrigin = root.Position
-	end)
-
-	new("TextLabel", {
-		Parent = topbar, BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(10, 7),
-		Size = UDim2.fromOffset(42, 24),
-		Font = Enum.Font.Code, TextSize = 16, Text = "TFS",
-		TextXAlignment = Enum.TextXAlignment.Left,
-		TextColor3 = COLOR.accent,
-	})
-	new("TextLabel", {
-		Parent = topbar, BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(46, 13),
-		Size = UDim2.fromOffset(24, 16),
-		Font = Enum.Font.Code, TextSize = 9, Text = "HUB",
-		TextXAlignment = Enum.TextXAlignment.Left,
-		TextColor3 = COLOR.dim,
-	})
 
 	ui.tabs = {}
-	local tabDefs = {
-		{ key = "auto", label = "AUTO", x = 72, w = 44 },
-		{ key = "remotes", label = "REMOTES", x = 118, w = 68 },
-		{ key = "ui", label = "UI", x = 188, w = 32 },
-		{ key = "data", label = "DATA", x = 222, w = 42 },
-	}
+	local tabDefs
+	local tabY = EMBED and 3 or 7
+	if EMBED then
+		tabDefs = {
+			{ key = "auto", label = "AUTO", x = 8, w = 42 },
+			{ key = "remotes", label = "REMOTES", x = 54, w = 64 },
+			{ key = "ui", label = "UI", x = 122, w = 30 },
+			{ key = "data", label = "DATA", x = 156, w = 38 },
+			{ key = "load", label = "LOAD", x = 198, w = 38 },
+		}
+	else
+		tabDefs = {
+			{ key = "auto", label = "AUTO", x = 68, w = 38 },
+			{ key = "remotes", label = "REMOTES", x = 108, w = 60 },
+			{ key = "ui", label = "UI", x = 170, w = 30 },
+			{ key = "data", label = "DATA", x = 202, w = 38 },
+			{ key = "load", label = "LOAD", x = 242, w = 36 },
+		}
+	end
 	for _, def in ipairs(tabDefs) do
 		local key = def.key
 		local btn = new("TextButton", {
 			Parent = topbar,
-			Position = UDim2.fromOffset(def.x, 7),
+			Position = UDim2.fromOffset(def.x, tabY),
 			Size = UDim2.fromOffset(def.w, 26),
 			BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false,
 			BackgroundColor3 = COLOR.raised,
@@ -2268,7 +2473,7 @@ local function buildUI()
 	local statusPill = new("TextLabel", {
 		Parent = topbar,
 		AnchorPoint = Vector2.new(1, 0.5),
-		Position = UDim2.new(1, -82, 0.5, 0),
+		Position = EMBED and UDim2.new(1, -10, 0.5, 0) or UDim2.new(1, -82, 0.5, 0),
 		Size = UDim2.fromOffset(54, 20),
 		BackgroundTransparency = 0, BorderSizePixel = 0,
 		BackgroundColor3 = COLOR.surface,
@@ -2279,45 +2484,47 @@ local function buildUI()
 	stroke(statusPill, COLOR.line, 1)
 	ui.statusPill = statusPill
 
-	local function topButton(glyph, offsetX, onClick)
-		local btn = new("TextButton", {
-			Parent = topbar,
-			AnchorPoint = Vector2.new(1, 0.5),
-			Position = UDim2.new(1, offsetX, 0.5, 0),
-			Size = UDim2.fromOffset(34, 34),
-			BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false,
-			Font = Enum.Font.Gotham, TextSize = 18, Text = glyph,
-			TextColor3 = COLOR.muted,
+	if not EMBED then
+		local function topButton(glyph, offsetX, onClick)
+			local btn = new("TextButton", {
+				Parent = topbar,
+				AnchorPoint = Vector2.new(1, 0.5),
+				Position = UDim2.new(1, offsetX, 0.5, 0),
+				Size = UDim2.fromOffset(34, 34),
+				BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false,
+				Font = Enum.Font.Gotham, TextSize = 18, Text = glyph,
+				TextColor3 = COLOR.muted,
+			})
+			corner(btn, 8)
+			btn.MouseEnter:Connect(function()
+				btn.BackgroundTransparency = 0
+				btn.BackgroundColor3 = COLOR.raised
+			end)
+			btn.MouseLeave:Connect(function()
+				btn.BackgroundTransparency = 1
+			end)
+			btn.Activated:Connect(onClick)
+			return btn
+		end
+
+		topButton("–", -42, function() setWindowVisible(false) end)
+		topButton("×", -6, function() destroyHub() end)
+
+		new("Frame", {
+			Parent = root, BackgroundTransparency = 0, BorderSizePixel = 0,
+			Position = UDim2.new(0, 0, 0, TOP_H),
+			Size = UDim2.new(1, 0, 0, 1),
+			BackgroundColor3 = COLOR.line,
 		})
-		corner(btn, 8)
-		btn.MouseEnter:Connect(function()
-			btn.BackgroundTransparency = 0
-			btn.BackgroundColor3 = COLOR.raised
-		end)
-		btn.MouseLeave:Connect(function()
-			btn.BackgroundTransparency = 1
-		end)
-		btn.Activated:Connect(onClick)
-		return btn
 	end
 
-	topButton("–", -42, function() setWindowVisible(false) end)
-	topButton("×", -6, function() destroyHub() end)
-
-	new("Frame", {
-		Parent = root, BackgroundTransparency = 0, BorderSizePixel = 0,
-		Position = UDim2.new(0, 0, 0, TOP_H),
-		Size = UDim2.new(1, 0, 0, 1),
-		BackgroundColor3 = COLOR.line,
-	})
-
 	-- view helpers ---------------------------------------------------------------
-	local function scrollList(parent, name)
+	local function scrollList(parent, name, height)
 		local view = new("ScrollingFrame", {
 			Parent = parent, Name = name,
 			BackgroundTransparency = 1, BorderSizePixel = 0,
 			Position = UDim2.fromOffset(0, HEAD_H),
-			Size = UDim2.fromOffset(BASE_W, LIST_H),
+			Size = UDim2.fromOffset(BASE_W, height or LIST_H),
 			CanvasSize = UDim2.new(0, 0, 0, 0),
 			ScrollingDirection = Enum.ScrollingDirection.Y,
 			ScrollBarThickness = 4, ScrollBarImageTransparency = 0.4,
@@ -2532,6 +2739,62 @@ local function buildUI()
 	ui.dataList = dataList
 	ui.updateDataCanvas = dataCanvasUpdate
 
+	-- ---- LOAD view ---------------------------------------------------------------------
+	local loadView = new("Frame", {
+		Parent = root, Visible = false, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(0, BODY_Y),
+		Size = UDim2.fromOffset(BASE_W, BODY_H),
+	})
+	ui.loadView = loadView
+
+	local urlBox = new("TextBox", {
+		Parent = loadView,
+		Position = UDim2.fromOffset(10, 2),
+		Size = UDim2.fromOffset(296, 24),
+		BackgroundTransparency = 0, BorderSizePixel = 0,
+		BackgroundColor3 = COLOR.surface,
+		Font = Enum.Font.Code, TextSize = 11,
+		PlaceholderText = "any script URL (https://…)",
+		PlaceholderColor3 = COLOR.dim,
+		ClearTextOnFocus = false,
+		Text = "", TextColor3 = COLOR.text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	})
+	corner(urlBox, 7)
+	stroke(urlBox, COLOR.line, 1)
+	ui.urlBox = urlBox
+
+	local urlLoad = new("TextButton", {
+		Parent = loadView,
+		Position = UDim2.fromOffset(310, 2),
+		Size = UDim2.fromOffset(100, 24),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.cyan,
+		Font = Enum.Font.GothamBold, TextSize = 10, Text = "LOAD URL",
+		TextColor3 = COLOR.bg,
+	})
+	corner(urlLoad, 7)
+	urlLoad.Activated:Connect(function()
+		local url = ui.urlBox and tostring(ui.urlBox.Text or "") or ""
+		runScriptFromUrl(url, "URL script")
+	end)
+
+	local loadListH = LIST_H - 22
+	local loadList, _, loadCanvasUpdate = scrollList(loadView, "LoadList", loadListH)
+	ui.loadList = loadList
+	ui.updateLoadCanvas = loadCanvasUpdate
+
+	ui.loadStatus = new("TextLabel", {
+		Parent = loadView, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, HEAD_H + loadListH + 4),
+		Size = UDim2.fromOffset(CARD_W - 24, 16),
+		Font = Enum.Font.Code, TextSize = 9,
+		Text = "Built scripts from the repo · LOAD URL runs any raw script",
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = COLOR.muted,
+	})
+
 	-- ---- log line ---------------------------------------------------------------------
 	local logBar = new("Frame", {
 		Parent = root, Name = "Log",
@@ -2565,8 +2828,8 @@ local function buildUI()
 	-- ---- fire sheet (covers everything below the top bar) --------------------------------
 	local sheet = new("Frame", {
 		Parent = root, Name = "Sheet", Visible = false,
-		Position = UDim2.fromOffset(0, TOP_H + 1),
-		Size = UDim2.new(1, 0, 1, -(TOP_H + 1)),
+		Position = UDim2.fromOffset(0, SHEET_Y),
+		Size = UDim2.new(1, 0, 1, SHEET_H_OFF),
 		BackgroundTransparency = 0, BorderSizePixel = 0,
 		BackgroundColor3 = COLOR.bg,
 		ClipsDescendants = true,
@@ -2720,7 +2983,11 @@ local function buildUI()
 	})
 
 	setTab("auto")
-	setWindowVisible(true)
+	if EMBED then
+		if type(HOST.mounted) == "function" then pcall(HOST.mounted, root) end
+	else
+		setWindowVisible(true)
+	end
 end
 
 -- ---- input ---------------------------------------------------------------------
@@ -2768,12 +3035,38 @@ local function startInput()
 end
 
 local function boot()
+	if not game:IsLoaded() then game.Loaded:Wait() end
+
+	if EMBED then
+		-- hosted inside VPZ HUB's TFS tab: build into the slot it handed over ------
+		loadArgs()
+		buildUI()
+		startAutoScheduler()
+
+		ui.remotes = scanRemotes()
+		ui.remotesAt = os.clock()
+		refreshRemotesHead()
+
+		task.spawn(function()
+			while ui.gui ~= nil and ui.gui.Parent ~= nil do
+				local now = os.clock()
+				if ui.tab == "data" and ui.data and now >= (ui.dataNext or 0) then
+					ui.dataNext = now + 1
+					refreshData()
+				end
+				task.wait(0.2)
+			end
+		end)
+
+		setStatus("READY", "green")
+		log(("TFS tab ready · %d remotes found"):format(#(ui.remotes or {})), "green")
+		return
+	end
+
 	local previous = GENV[GENV_KEY]
 	if type(previous) == "table" and type(previous.destroy) == "function" then
 		pcall(previous.destroy)
 	end
-
-	if not game:IsLoaded() then game.Loaded:Wait() end
 
 	loadArgs()
 	buildUI()
@@ -2786,7 +3079,7 @@ local function boot()
 	refreshRemotesHead()
 
 	task.spawn(function()
-		while ui.gui ~= nil do
+		while ui.gui ~= nil and ui.gui.Parent ~= nil do
 			local now = os.clock()
 			if ui.tab == "data" and ui.data and now >= (ui.dataNext or 0) then
 				ui.dataNext = now + 1

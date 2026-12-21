@@ -153,10 +153,20 @@ learned reliability correlates with real outcomes.
 
 ## VPZ HUB — mobile game scanner (executor script)
 
-`ScriptHub.lua` is a self-contained, mobile-friendly scanner window — two tabs
-(SCANNER · SEND), no Rayfield, no PackAI dependency. Run it from an executor:
+`ScriptHub.lua` is a self-contained, mobile-friendly scanner hub — one window
+with tabs SCANNER · BYPASS · SEND · TFS, no Rayfield, no PackAI dependency.
+Run it from an executor:
 
 `loadstring(game:HttpGet("https://raw.githubusercontent.com/kendrickfesser-eng/PackSteal-AI-Engine/main/ScriptHub.lua"))()`
+
+* **TFS tab** — a separate tab beside the scanner tabs: on first open it loads
+  `TFSHub.lua` from this repo and mounts it inside the same window (AUTO ·
+  REMOTES · UI · DATA · LOAD sub-tabs, no second window). If the download or
+  compile fails the tab shows the error and retries on the next tap; the
+  scanner's tables sit untouched while it is open.
+* **LOAD sub-tab** (inside TFS) — loads the scripts we built from the repo in
+  any game: TFS HUB, VPZ HUB (reload), ANIME PACK HUB, MOVEMENT SCANNER,
+  OVERFLOW.CX — plus a URL box that runs any raw `https://` script.
 
 * **Remotes** — walks the whole DataModel and sweeps `getinstances()` in memory,
   listing every RemoteEvent, RemoteFunction, UnreliableRemoteEvent, BindableEvent
@@ -218,13 +228,19 @@ Console: `_G.VPZ.show() / hide() / toggle() / rescan() / copy() / report()`.
 
 ## TFS HUB — automation + remote / UI / data tools (executor script)
 
-`TFSHub.lua` is a second self-contained, mobile-friendly hub built from the
+`TFSHub.lua` is a self-contained, mobile-friendly hub built from the
 VPZ BYPASS scan of the TFS game (Trade, TradeEvent, Shop, Purchase, Gift,
 ThrowGift, CommunityGift, Admin, Cook, CookEvent, CookMove, CarryPlace,
-Climb, Debug, Feedback, GetData + TFSHud / TFSOverlay). Run it from an
-executor:
+Climb, Debug, Feedback, GetData + TFSHud / TFSOverlay). Run it on its own:
 
 `loadstring(game:HttpGet("https://raw.githubusercontent.com/kendrickfesser-eng/PackSteal-AI-Engine/main/TFSHub.lua"))()`
+
+It also runs hosted: `ScriptHub.lua`'s TFS tab loads this file and sets
+`getgenv().TFS_HOST = { slot, root, mounted }`; when that exists the hub
+mounts into the slot (420×399 under the scanner's top bar, its own sub-tab row
+instead of a top bar) and skips its ScreenGui, bubble and RightControl.
+* **LOAD sub-tab** — loads the scripts we built (TFS HUB, VPZ HUB, ANIME PACK
+  HUB, MOVEMENT SCANNER, OVERFLOW.CX) or any raw script URL in one tap.
 
 * **AUTO tab** — seven toggles, each with its own interval (− / +) and live
   status: auto pick prompts (pick / huge / colossal / large / big / free /
