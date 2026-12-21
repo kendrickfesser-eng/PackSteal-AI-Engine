@@ -1,0 +1,3369 @@
+--[[
+	PACK HUB — game tab for the anime pack game (Roblox executor script)
+	===================================================================
+	Built from the VPZ BYPASS scan + the PackAI engine knowledge of the game:
+	  • Workspace.Plots.<n>.PlotModel — SpawnPoint, PlacedPacks, Treadmil,
+	    UpgradeFence, LuckBoostMachine, Chest, Giftbox, HatcheryModel
+	  • Workspace.Game.Packs.Stage1..10 — SpawnedPacks, Enemy, Hitbox
+	  • ReplicatedStorage.Remotes.* — Packs (PlaceOwned, Merge, EquipBest …),
+	    Trade (Offer/Accept), Daily.Claim, FreeGift.Claim, Offline.Claim,
+	    Index.ClaimReward, Economy.SellHeld, Treadmill.AutoTap/Upgrade/Boost,
+	    Rebirth.Request, Summon.Roll, Tools, Auras, Dogs, Coaches, FX.* …
+	  • leaderstats: Cash · Speed · Money/s (StringValue)
+
+	Hosted by ScriptHub.lua (SCANNER · BYPASS · SEND · PACK) as the PACK tab —
+	it reads getgenv().PACK_HOST = { slot, root, mounted } and mounts into
+	that slot. Standalone it opens its own 420x440 window.
+
+	Sub-tabs inside PACK:
+	  STEAL  — toggle switches (green ON / gray OFF): auto steal (best luck
+	           pack → steal prompt → carry → home → place), auto sell, auto
+	           claim, treadmill autotap, equip best, auto rebirth + buttons.
+	  PACKS  — scans every zone (stream request), lists packs by luck score,
+	           marks the best luck pack, tap a row to steal it once.
+	  MOVE   — adaptive hop movement: pace, step, snap-backs, verify hops,
+	           snap-back speed test (MovementScanner logic) → fastest safe.
+	  REMOTES— game remotes, searchable, fire sheet with saved arguments.
+	  UI     — PlayerGui buttons: tap to press, hold to copy path.
+	  DASH   — live dashboard of everything it is doing + issues + COPY report.
+
+	Anti-cheat safe: verified CFrame hops within the measured safe step and
+	rate budget, snap-back detection lowers the pace, blocked hops sidestep
+	then walk with the game's own WalkSpeed. Nothing writes WalkSpeed.
+]]
+
+-- ============================================================
+-- 1. LOOK
+-- ============================================================
+local COLOR = {
+	bg = Color3.fromRGB(10, 12, 16),
+	panel = Color3.fromRGB(14, 17, 22),
+	surface = Color3.fromRGB(18, 22, 28),
+	raised = Color3.fromRGB(26, 31, 40),
+	line = Color3.fromRGB(34, 40, 50),
+	text = Color3.fromRGB(232, 238, 246),
+	muted = Color3.fromRGB(128, 142, 156),
+	dim = Color3.fromRGB(84, 96, 110),
+	green = Color3.fromRGB(96, 240, 156),
+	cyan = Color3.fromRGB(96, 214, 255),
+	amber = Color3.fromRGB(255, 206, 100),
+	red = Color3.fromRGB(255, 110, 120),
+	violet = Color3.fromRGB(158, 130, 255),
+	accent = Color3.fromRGB(158, 130, 255),
+	off = Color3.fromRGB(64, 72, 84),
+}
+
+local BASE_W = 420
+local BASE_H = 440
+local TOP_H = 40
+local FOOT = 8
+local LOG_H = 24
+local HEAD_H = 28
+local CARD_W = 400
+local ARGS_FILE = "pack_hub_args.txt"
+local GENV_KEY = "PACK"
+
+local HOST = nil
+do
+	local shared = nil
+	if type(getgenv) == "function" then
+		local ok, got = pcall(getgenv)
+		if ok and type(got) == "table" then shared = got end
+	end
+	if shared == nil then shared = _G end
+	if type(shared.PACK_HOST) == "table" then HOST = shared.PACK_HOST end
+end
+local EMBED = HOST ~= nil
+
+local BODY_Y = EMBED and 33 or 74
+local LOG_Y = EMBED and 367 or (BASE_H - FOOT - LOG_H)
+local BODY_H = LOG_Y - BODY_Y - 4
+local LIST_H = BODY_H - HEAD_H
+local SHEET_Y = EMBED and 0 or (TOP_H + 1)
+local SHEET_H_OFF = EMBED and 0 or -(TOP_H + 1)
+
+-- ============================================================
+-- 2. ENVIRONMENT
+-- ============================================================
+local function getEnv()
+	if type(getgenv) == "function" then
+		local ok, shared = pcall(getgenv)
+		if ok and type(shared) == "table" then return shared end
+	end
+	return _G
+end
+local GENV = getEnv()
+
+local function getFn(name)
+	local fn = GENV[name]
+	if type(fn) ~= "function" then fn = _G[name] end
+	if type(fn) == "function" then return fn end
+	return nil
+end
+
+local function copyText(txt)
+	if type(txt) ~= "string" or #txt == 0 then return false end
+	local fn = getFn("setclipboard")
+	if fn and pcall(fn, txt) then return true end
+	if type(writeclipboard) == "function" and pcall(writeclipboard, txt) then return true end
+	if type(toclipboard) == "function" and pcall(toclipboard, txt) then return true end
+	return false
+end
+
+local services = {}
+local function service(name)
+	local found = services[name]
+	if not found then
+		found = game:GetService(name)
+		services[name] = found
+	end
+	return found
+end
+
+local Players = service("Players")
+local TweenService = service("TweenService")
+local UserInputService = service("UserInputService")
+local RunService = service("RunService")
+local LP = Players.LocalPlayer
+
+local function fmt(n)
+	local s = tostring(math.floor(tonumber(n) or 0))
+	local out = s:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+	return out
+end
+
+local function clip(text, n)
+	local s = tostring(text or "")
+	n = n or 60
+	if #s > n then s = s:sub(1, n) .. "…" end
+	return s
+end
+
+local function fmtInterval(v)
+	local s = string.format("%.2f", tonumber(v) or 0)
+	s = s:gsub("0+$", ""):gsub("%.$", "")
+	if s == "" then s = "0" end
+	return s .. "s"
+end
+
+local function fullPath(inst)
+	local ok, name = pcall(function() return inst:GetFullName() end)
+	if ok and type(name) == "string" and #name > 0 then return name end
+	local okN, plain = pcall(function() return tostring(inst.Name) end)
+	if okN and type(plain) == "string" then return plain end
+	return "?"
+end
+
+local function matchesAny(text, words)
+	for _, w in ipairs(words) do
+		if text:find(w, 1, true) then return w end
+	end
+	return nil
+end
+
+local function getHRP()
+	local ok, char = pcall(function() return LP and LP.Character end)
+	if not ok or not char then return nil end
+	local hrp = nil
+	pcall(function() hrp = char:FindFirstChild("HumanoidRootPart") end)
+	return hrp
+end
+
+local function getHum()
+	local ok, char = pcall(function() return LP and LP.Character end)
+	if not ok or not char then return nil end
+	local hum = nil
+	pcall(function() hum = char:FindFirstChildOfClass("Humanoid") end)
+	return hum
+end
+
+local function getChar()
+	local ok, char = pcall(function() return LP and LP.Character end)
+	if not ok then char = nil end
+	return char, getHRP(), getHum()
+end
+
+-- ============================================================
+-- 3. GAME KNOWLEDGE — remotes, packs, luck, base, carry
+-- ============================================================
+local REMOTE_TAG = {
+	RemoteEvent = "EVENT",
+	RemoteFunction = "FUNC",
+	UnreliableRemoteEvent = "UNREL",
+}
+
+local CORE_REMOTES = {
+	"Packs.PlaceOwned", "Packs.OpenOwned", "Packs.Merge", "Packs.CarryAction",
+	"Packs.Equip", "Packs.EquipBest",
+	"Tools.EquipWeapon", "Tools.RequestEquip",
+	"Christmas.DropGift", "Christmas.OpenGift", "Christmas.Delivered",
+	"FX.PackGrab", "Economy.SellHeld", "Rebirth.Request",
+	"FreeGift.Claim", "Daily.Claim", "Index.ClaimReward", "Offline.Claim",
+	"Treadmill.AutoTap", "Treadmill.Upgrade", "Treadmill.Boost",
+	"Trade.Offer", "Trade.Accept", "Trade.Request", "Trade.RequestUpdate",
+	"Summon.Roll", "Perks.Roll", "Perks.Decline", "Grades.Roll", "Traits.Roll",
+	"Economy.SellInventory", "Economy.SellItems", "Economy.SetLocked",
+	"Auras.Purchase", "Auras.Equip", "Dogs.Equip", "Coaches.Equip",
+	"Craft.Spin", "Craft.SpinAll", "Monetization.GiftMultiplierCandidates",
+	"Monetization.GiftCandidates", "Codes.Redeem",
+}
+local CORE_SET = {}
+for _, p in ipairs(CORE_REMOTES) do CORE_SET[p:lower()] = true end
+
+local RARITY_RANK = {
+	Common = 1, Uncommon = 2, Rare = 3, Epic = 4, Legendary = 5, Exclusive = 6,
+	Supreme = 7, Mythical = 8, Immortal = 9, Godlike = 10, Divinity = 11,
+	Absolute = 12, Primordial = 13, Eternal = 14, Omniversal = 15,
+	["Above All"] = 16, ["???"] = 17,
+}
+local MUTATION_SCORE = {
+	Gold = 20, Diamond = 30, Emerald = 35, Glitched = 45, Cursed = 50,
+	Demonic = 60, Permafrost = 70, Transcendent = 90,
+}
+local LUCK_ATTRS = {
+	"Luck", "LuckValue", "LuckMultiplier", "Multiplier", "LuckScore",
+	"Power", "Value", "BaseLuck", "Chance", "DropChance",
+}
+local OWNER_ATTRS = {
+	"HatcheryOwner", "OwnerId", "OwnerUserId", "PlacementIntroOwnerUserId",
+	"Owner", "PlayerId", "UserId", "OwnerName", "PlayerName", "ClaimedBy",
+}
+local CARRY_ATTRS = { "Stealing", "Carrying", "CarryingPack", "HoldingPack", "IsCarrying", "Holding" }
+
+local function resolvePath(root, path)
+	if not root then return nil end
+	local cur = root
+	for seg in string.gmatch(tostring(path or ""), "[^%.]+") do
+		if not cur then return nil end
+		local ok, child = pcall(function() return cur:FindFirstChild(seg) end)
+		cur = ok and child or nil
+	end
+	return cur
+end
+
+local function isRemoteClass(inst)
+	local ok, class = pcall(function() return inst.ClassName end)
+	return ok and class ~= nil and REMOTE_TAG[class] ~= nil
+end
+
+local function coreRemote(path)
+	local inst = resolvePath(service("ReplicatedStorage"), "Remotes." .. tostring(path))
+	if inst and isRemoteClass(inst) then return inst end
+	return nil
+end
+
+local remoteCache = { at = 0, list = {}, byName = {} }
+
+local function allRemotes()
+	local now = os.clock()
+	if now - remoteCache.at < 4 and #remoteCache.list > 0 then return remoteCache.list end
+	remoteCache.at = now
+	remoteCache.list = {}
+	remoteCache.byName = {}
+	local rs = service("ReplicatedStorage")
+	local folder = nil
+	pcall(function() folder = rs:FindFirstChild("Remotes") end)
+	local root = folder or rs
+	local ok, descs = pcall(function() return root:GetDescendants() end)
+	if not ok or not descs then return remoteCache.list end
+	local prefix = folder and (tostring(folder.Name) .. ".") or ""
+	for _, inst in ipairs(descs) do
+		local okC, class = pcall(function() return inst.ClassName end)
+		if okC and class and REMOTE_TAG[class] then
+			local name = "?"
+			pcall(function() name = tostring(inst.Name) end)
+			local fp = fullPath(inst)
+			local short = fp
+			if folder then
+				local i = fp:find("Remotes.", 1, true)
+				if i then short = fp:sub(i + 8) end
+			end
+			local listeners = nil
+			local getConn = getFn("getconnections")
+			if getConn then
+				pcall(function()
+					local sig = nil
+					if class == "RemoteEvent" or class == "UnreliableRemoteEvent" then sig = inst.OnClientEvent
+					elseif class == "RemoteFunction" then sig = inst.OnClientInvoke end
+					if sig then
+						local conns = getConn(sig)
+						if type(conns) == "table" then listeners = #conns end
+					end
+				end)
+			end
+			local rec = {
+				inst = inst, class = class, name = name, path = fp, short = short,
+				folder = folder ~= nil, core = CORE_SET[tostring(short):lower()] == true,
+				listeners = listeners, unreliable = class == "UnreliableRemoteEvent",
+				fireOnly = listeners == 0,
+			}
+			remoteCache.list[#remoteCache.list + 1] = rec
+			remoteCache.byName[tostring(name):lower()] = rec
+		end
+	end
+	table.sort(remoteCache.list, function(a, b)
+		if a.core ~= b.core then return a.core == true end
+		if a.unreliable ~= b.unreliable then return a.unreliable == true end
+		if a.class ~= b.class then return tostring(a.class) < tostring(b.class) end
+		return tostring(a.short) < tostring(b.short)
+	end)
+	return remoteCache.list
+end
+
+local function findRemote(path)
+	local direct = coreRemote(path)
+	if direct then
+		local name, short = "?", tostring(path)
+		pcall(function() name = tostring(direct.Name) end)
+		return direct, short, name
+	end
+	local last = tostring(path):match("([^%.]+)$") or tostring(path)
+	for _, r in ipairs(allRemotes()) do
+		if tostring(r.name):lower() == last:lower() then
+			return r.inst, r.short, r.name
+		end
+	end
+	return nil, nil, nil
+end
+
+-- ---- pack config + luck ------------------------------------------------------
+local packConfig = nil
+local packConfigTried = false
+
+local function getPacksConfig()
+	if packConfigTried then return packConfig end
+	packConfigTried = true
+	local ok, mod = pcall(function()
+		local shared = service("ReplicatedStorage"):FindFirstChild("Shared")
+		local cfgs = shared and shared:FindFirstChild("Configs")
+		local module = cfgs and cfgs:FindFirstChild("PacksConfig")
+		return module and require(module) or nil
+	end)
+	if ok and type(mod) == "table" then packConfig = mod end
+	return packConfig
+end
+
+local function configLuck(packName)
+	local cfg = getPacksConfig()
+	if type(cfg) ~= "table" or type(packName) ~= "string" then return nil end
+	local lowerName = packName:lower()
+	local function numberFrom(tbl)
+		if type(tbl) ~= "table" then return nil end
+		for _, key in ipairs({ "Luck", "LuckValue", "LuckMultiplier", "BaseLuck", "Multiplier", "LuckScore", "Value", "DropChance" }) do
+			local v = tbl[key]
+			if type(v) == "number" and v > 0 then return v end
+		end
+		return nil
+	end
+	for _, tableName in ipairs({ "Luck", "LuckStats", "PackLuck", "PackStats", "Packs" }) do
+		local t = cfg[tableName]
+		if type(t) == "table" then
+			local direct = numberFrom(t[packName]) or numberFrom(t[lowerName])
+			if direct then return direct, tableName end
+			for k, v in pairs(t) do
+				if type(k) == "string" and k:lower() == lowerName then
+					local found = numberFrom(v)
+					if found then return found, tableName end
+				end
+			end
+		end
+	end
+	local flat = numberFrom(cfg)
+	if flat then return flat, "root" end
+	return nil
+end
+
+local function packLuckOf(model, packName)
+	for _, attr in ipairs(LUCK_ATTRS) do
+		local ok, v = pcall(function() return model:GetAttribute(attr) end)
+		if ok and type(v) == "number" and v > 0 then return v, "attr:" .. attr end
+	end
+	local fromCfg, tableName = configLuck(packName or "?")
+	if fromCfg then return fromCfg, "config:" .. tostring(tableName) end
+	local rarity, mutation = nil, nil
+	pcall(function() rarity = model:GetAttribute("Rarity") or model:GetAttribute("HatcheryRarity") end)
+	pcall(function() mutation = model:GetAttribute("Mutation") end)
+	local rank = RARITY_RANK[tostring(rarity or "")] or 0
+	local mutScore = MUTATION_SCORE[tostring(mutation or "")] or 0
+	if rank > 0 or mutScore > 0 then return rank + mutScore / 20, "derived" end
+	return nil, "none"
+end
+
+local function stageNumber(name)
+	local n = tostring(name or ""):match("%d+")
+	return tonumber(n) or 0
+end
+
+local function packScore(entry)
+	if not entry then return 0 end
+	local luck = entry.luck or 0
+	local stage = stageNumber(entry.stage)
+	local score = luck * 1e6 * (1 + stage * 0.02)
+		+ (entry.rarityRank or 0) * 1e4
+		+ (entry.mutationScore or 0) * 1e3
+		+ (entry.weight or 0) * 10
+	if entry.placed then score = score - 2e5 end
+	return score
+end
+
+-- ---- pack model helpers ------------------------------------------------------
+local function positionOf(inst)
+	local ok, pos = pcall(function()
+		if inst:IsA("BasePart") then return inst.Position end
+		if inst:IsA("Model") then
+			if inst.PrimaryPart then return inst.PrimaryPart.Position end
+			local okP, cf = pcall(function() return inst:GetPivot() end)
+			if okP and cf then return cf.Position end
+		end
+		local part = inst:FindFirstChildWhichIsA("BasePart", true)
+		return part and part.Position or nil
+	end)
+	if ok and pos then return pos end
+	return nil
+end
+
+local function promptText(d)
+	local action, object = "", ""
+	pcall(function() action = tostring(d.ActionText or "") end)
+	pcall(function() object = tostring(d.ObjectText or "") end)
+	return (action .. " " .. object .. " " .. tostring(d.Name)):lower()
+end
+
+local function stealPromptOf(model)
+	local found = nil
+	if not model then return nil end
+	pcall(function()
+		for _, d in ipairs(model:GetDescendants()) do
+			if d:IsA("ProximityPrompt") then
+				local text = promptText(d)
+				if text:find("steal", 1, true) or text:find("grab", 1, true)
+					or text:find("take", 1, true) or text:find("pick", 1, true) then
+					found = d
+					return
+				end
+			end
+		end
+	end)
+	return found
+end
+
+local function stageOf(model)
+	local cur = model
+	local depth = 0
+	while cur and cur ~= workspace and depth < 8 do
+		local ok, n = pcall(function() return tostring(cur.Name):lower() end)
+		if ok and (n:find("stage", 1, true) or n:find("zone", 1, true)) then
+			return tostring(cur.Name)
+		end
+		cur = cur.Parent
+		depth = depth + 1
+	end
+	local attr = nil
+	pcall(function() attr = model:GetAttribute("Pack") or model:GetAttribute("Stage") end)
+	if attr ~= nil then return tostring(attr) end
+	return nil
+end
+
+local function isPlacedAncestor(model)
+	local cur = model
+	local depth = 0
+	while cur and cur ~= workspace and depth < 6 do
+		local ok, n = pcall(function() return tostring(cur.Name):lower() end)
+		if ok and n:find("placedpacks", 1, true) then return true end
+		cur = cur.Parent
+		depth = depth + 1
+	end
+	return false
+end
+
+local function isCarrying()
+	for _, name in ipairs(CARRY_ATTRS) do
+		local ok, v = pcall(function() return LP:GetAttribute(name) end)
+		if ok and v == true then return true, name end
+	end
+	local found, foundName = false, nil
+	pcall(function()
+		for k, v in pairs(LP:GetAttributes()) do
+			local key = tostring(k):lower()
+			if type(v) == "boolean" and (key:find("steal", 1, true) or key:find("carry", 1, true) or key:find("hold", 1, true)) then
+				if v == true then found = true; foundName = tostring(k); break end
+			end
+		end
+	end)
+	if found then return true, "attr:" .. tostring(foundName) end
+	return false, "none"
+end
+
+-- ---- own base (positive ownership evidence only) ----------------------------
+local baseCache = { at = 0, base = nil }
+
+local function plotSpot(plot)
+	local best, bestScore = nil, -math.huge
+	pcall(function()
+		for _, d in ipairs(plot:GetDescendants()) do
+			if d:IsA("BasePart") and d.Parent then
+				local n = tostring(d.Name):lower()
+				local score = 0
+				if n:find("spawn", 1, true) then score = score + 50 end
+				if n:find("base", 1, true) then score = score + 40 end
+				if n:find("plot", 1, true) then score = score + 30 end
+				if n:find("center", 1, true) or n:find("centre", 1, true) then score = score + 25 end
+				if n:find("pad", 1, true) or n:find("slot", 1, true) then score = score + 10 end
+				score = score + math.clamp(d.Size.X * d.Size.Z / 400, 0, 20)
+				if score > bestScore then bestScore = score; best = d end
+			end
+		end
+	end)
+	local pos = best and best.Position or positionOf(plot)
+	local slots = {}
+	pcall(function()
+		for _, d in ipairs(plot:GetDescendants()) do
+			if d:IsA("BasePart") and d.Parent then
+				local n = tostring(d.Name):lower()
+				local isSlot = false
+				pcall(function()
+					isSlot = d:GetAttribute("SlotIndex") ~= nil or d:GetAttribute("PlacementSlot") ~= nil
+				end)
+				if isSlot or n:find("slot", 1, true) or n:find("pad", 1, true) or n:find("plinth", 1, true) then
+					local occupied = false
+					for _, c in ipairs(d:GetChildren()) do
+						local okP, attr = pcall(function() return c:GetAttribute("PackId") end)
+						if okP and attr ~= nil then occupied = true; break end
+					end
+					slots[#slots + 1] = { position = d.Position, index = d:GetAttribute("SlotIndex"), occupied = occupied }
+				end
+			end
+		end
+	end)
+	table.sort(slots, function(a, b) return (tonumber(a.index) or 999) < (tonumber(b.index) or 999) end)
+	return pos, slots
+end
+
+local function spawnPointPos()
+	local sp = nil
+	pcall(function()
+		local j = workspace:FindFirstChild("JoinSpawn")
+		if j then sp = j end
+	end)
+	if not sp then
+		pcall(function()
+			for _, c in ipairs(workspace:GetChildren()) do
+				if c:IsA("SpawnLocation") then sp = c; break end
+			end
+		end)
+	end
+	if sp then
+		local ok, pos = pcall(function() return sp.Position end)
+		if ok and pos then return pos, sp end
+	end
+	return nil, nil
+end
+
+local function findOwnBase()
+	local myId = LP and tostring(LP.UserId) or ""
+	local myName = LP and tostring(LP.Name or ""):lower() or ""
+	local myDisplay = LP and tostring(LP.DisplayName or ""):lower() or ""
+	local best, bestConf, bestWhy = nil, 0, nil
+	local plots = workspace:FindFirstChild("Plots")
+	if plots then
+		pcall(function()
+			for _, plot in ipairs(plots:GetChildren()) do
+				local conf, why = 0, nil
+				local function bump(c, w)
+					if c > conf then conf, why = c, w end
+				end
+				local checked = 0
+				for _, d in ipairs(plot:GetDescendants()) do
+					checked = checked + 1
+					if checked % 400 == 0 then task.wait() end
+					if d.Parent then
+						for _, attr in ipairs(OWNER_ATTRS) do
+							local okA, v = pcall(function() return d:GetAttribute(attr) end)
+							if okA and v ~= nil then
+								local s = tostring(v)
+								local ls = s:lower()
+								if s == myId then bump(1.0, "attr:" .. attr)
+								elseif ls == myName or ls == myDisplay then bump(0.9, "attr:" .. attr .. "@name")
+								elseif myId ~= "" and s:find(myId, 1, true) then bump(0.8, "attr:" .. attr .. "@id") end
+							end
+						end
+						pcall(function()
+							if d:IsA("StringValue") or d:IsA("IntValue") or d:IsA("NumberValue") then
+								local s = tostring(d.Value)
+								if s == myId then bump(0.85, "value:" .. d.Name)
+								elseif s:lower() == myName or s:lower() == myDisplay then bump(0.8, "value:" .. d.Name) end
+							elseif d:IsA("ObjectValue") then
+								if d.Value == LP then bump(1.0, "objectvalue:" .. d.Name) end
+							elseif d:IsA("TextLabel") then
+								local t = tostring(d.Text or ""):lower()
+								if (myName ~= "" and t:find(myName, 1, true)) or (myDisplay ~= "" and t:find(myDisplay, 1, true)) then
+									bump(0.8, "text:" .. d.Name)
+								end
+							end
+							if d:IsA("Model") and d:GetAttribute("PackId") ~= nil then
+								for _, attr in ipairs(OWNER_ATTRS) do
+									local okA, v = pcall(function() return d:GetAttribute(attr) end)
+									if okA and v ~= nil and tostring(v) == myId then bump(0.95, "ownPack") end
+								end
+							end
+						end)
+						if myName ~= "" and tostring(d.Name):lower() == myName then bump(0.9, "name:" .. d.Name) end
+					end
+				end
+				if conf >= 0.7 and conf > bestConf then
+					bestConf, best, bestWhy = conf, plot, why
+				end
+			end
+		end)
+	end
+	if best then
+		local pos, slots = plotSpot(best)
+		local pname = "?"
+		pcall(function() pname = tostring(best.Name) end)
+		return { plot = best, name = pname, position = pos, strategy = "owner:" .. tostring(bestWhy), confidence = bestConf, slots = slots or {} }
+	end
+	local spPos, spInst = spawnPointPos()
+	if spPos then
+		return { plot = nil, name = "spawn", position = spPos, strategy = "spawn_fallback", confidence = 0.5, slots = {}, spawn = spInst }
+	end
+	return nil
+end
+
+local function ownBase(force)
+	local now = os.clock()
+	if not force and baseCache.base and now - baseCache.at < 4 then return baseCache.base end
+	local b = findOwnBase()
+	baseCache.base = b
+	baseCache.at = now
+	return b
+end
+
+-- ---- pack scan ----------------------------------------------------------------
+local function validatePack(model, ownPlot)
+	if not model or not model.Parent then return nil end
+	if ownPlot then
+		local okD, isDesc = pcall(function() return model:IsDescendantOf(ownPlot) end)
+		if okD and isDesc then return nil end
+	end
+	local pos = positionOf(model)
+	if not pos then return nil end
+	local id = nil
+	pcall(function() id = model:GetAttribute("PackId") or model:GetAttribute("PackUID") end)
+	local prompt = stealPromptOf(model)
+	local tagged = false
+	pcall(function()
+		local cs = service("CollectionService")
+		for _, tag in ipairs({ "SpawnedPack", "PlacedPack", "Pack", "Stealable" }) do
+			if cs:HasTag(model, tag) then tagged = true; break end
+		end
+	end)
+	if id == nil and not tagged and not prompt then return nil end
+	local name = "?"
+	pcall(function() name = tostring(model.Name) end)
+	local rarity, mutation, weight = nil, nil, 0
+	pcall(function() rarity = model:GetAttribute("Rarity") or model:GetAttribute("HatcheryRarity") end)
+	pcall(function() mutation = model:GetAttribute("Mutation") end)
+	pcall(function() weight = tonumber(model:GetAttribute("Weight")) or 0 end)
+	local luck, luckSrc = packLuckOf(model, name)
+	local entry = {
+		model = model,
+		id = id ~= nil and tostring(id) or name,
+		name = name,
+		position = pos,
+		rarity = rarity,
+		rarityRank = RARITY_RANK[tostring(rarity or "")] or 0,
+		mutation = mutation,
+		mutationScore = MUTATION_SCORE[tostring(mutation or "")] or 0,
+		weight = weight,
+		stage = stageOf(model),
+		luck = luck or 0,
+		luckSource = luckSrc,
+		stealPrompt = prompt,
+		placed = isPlacedAncestor(model),
+	}
+	entry.score = packScore(entry)
+	return entry
+end
+
+local function scanPacks(deep)
+	local found, seen = {}, {}
+	local base = ownBase()
+	local ownPlot = base and base.plot or nil
+	local function consider(inst)
+		if not inst or seen[inst] then return end
+		seen[inst] = true
+		local ok, entry = pcall(validatePack, inst, ownPlot)
+		if ok and entry then found[#found + 1] = entry end
+	end
+	pcall(function()
+		local cs = service("CollectionService")
+		for _, tag in ipairs({ "SpawnedPack", "PlacedPack", "Pack", "Stealable" }) do
+			for _, m in ipairs(cs:GetTagged(tag)) do consider(m) end
+		end
+	end)
+	local gameF = workspace:FindFirstChild("Game")
+	local packsRoot = gameF and gameF:FindFirstChild("Packs")
+	if packsRoot then
+		pcall(function()
+			local n = 0
+			for _, st in ipairs(packsRoot:GetChildren()) do
+				local okD, descs = pcall(function() return st:GetDescendants() end)
+				if okD and descs then
+					for _, d in ipairs(descs) do
+						n = n + 1
+						if n % 400 == 0 then task.wait() end
+						local okC, isM = pcall(function() return d:IsA("Model") or d:IsA("BasePart") end)
+						if okC and isM then
+							local hasId = false
+							pcall(function() hasId = d:GetAttribute("PackId") ~= nil end)
+							if hasId then
+								consider(d)
+							elseif d:IsA("Model") and stealPromptOf(d) then
+								consider(d)
+							end
+						end
+					end
+				end
+			end
+		end)
+	end
+	if deep and #found == 0 then
+		pcall(function()
+			local n = 0
+			for _, d in ipairs(workspace:GetDescendants()) do
+				n = n + 1
+				if n > 60000 then break end
+				if n % 1500 == 0 then task.wait() end
+				if d:IsA("ProximityPrompt") then
+					local text = promptText(d)
+					if text:find("steal", 1, true) or text:find("grab", 1, true) then
+						local parent = d.Parent
+						local root = parent
+						if root and (root:IsA("BasePart") or root:IsA("Attachment")) then root = root.Parent or root end
+						if root then consider(root) end
+					end
+				end
+			end
+		end)
+	end
+	local hrp = getHRP()
+	local me = hrp and hrp.Position
+	for _, e in ipairs(found) do
+		e.distance = 99999
+		if me then
+			pcall(function()
+				e.distance = Vector3.new(e.position.X - me.X, 0, e.position.Z - me.Z).Magnitude
+			end)
+		end
+	end
+	table.sort(found, function(a, b)
+		if a.score ~= b.score then return a.score > b.score end
+		return (a.distance or 99999) < (b.distance or 99999)
+	end)
+	return found
+end
+
+local function streamAllZones()
+	local positions = {}
+	pcall(function()
+		local gameF = workspace:FindFirstChild("Game")
+		local packs = gameF and gameF:FindFirstChild("Packs")
+		if packs then
+			for _, st in ipairs(packs:GetChildren()) do
+				local p = st:FindFirstChildWhichIsA("BasePart", true)
+				if p then positions[#positions + 1] = p.Position end
+			end
+		end
+		local plots = workspace:FindFirstChild("Plots")
+		if plots then
+			for _, plot in ipairs(plots:GetChildren()) do
+				local p = plot:FindFirstChildWhichIsA("BasePart", true)
+				if p then positions[#positions + 1] = p.Position end
+			end
+		end
+	end)
+	local hasStream = false
+	pcall(function() hasStream = workspace.RequestStreamAroundAsync ~= nil end)
+	if hasStream then
+		for _, pos in ipairs(positions) do
+			task.spawn(function()
+				pcall(function() workspace:RequestStreamAroundAsync(pos, 0.5) end)
+			end)
+		end
+		if #positions > 0 then task.wait(0.45) end
+	end
+	return #positions
+end
+
+local function zoneNames()
+	local names = {}
+	pcall(function()
+		local gameF = workspace:FindFirstChild("Game")
+		local packs = gameF and gameF:FindFirstChild("Packs")
+		if packs then
+			for _, st in ipairs(packs:GetChildren()) do names[#names + 1] = tostring(st.Name) end
+		end
+	end)
+	table.sort(names, function(a, b)
+		local na, nb = stageNumber(a), stageNumber(b)
+		if na ~= nb then return na < nb end
+		return a < b
+	end)
+	return names
+end
+
+
+-- ============================================================
+-- 4. STATE + LOG
+-- ============================================================
+local state = {
+	phase = "idle",
+	task = "idle",
+	target = nil,
+	targetText = "-",
+	lastError = nil,
+	lastResult = "-",
+	packs = {},
+	scannedAt = 0,
+	zones = 0,
+	baseText = "-",
+	carry = false,
+	busy = false,
+	issues = {},
+	counts = { steals = 0, placed = 0, fails = 0, claims = 0, sells = 0, taps = 0, rebirths = 0 },
+	logLines = {},
+	lastSnapAt = 0,
+	lastSnapText = "-",
+	testText = "not run",
+	stealOn = false,
+	sellOn = false,
+	claimOn = false,
+	tapOn = false,
+	equipOn = false,
+	rebirthOn = false,
+	nextTapAt = 0,
+	nextClaimAt = 0,
+	nextRebirthAt = 0,
+}
+
+local ui = { tab = "steal" }
+
+local function log(text, tone)
+	local stamp = os.date("%H:%M:%S")
+	local message = tostring(text or "")
+	print(("[PACK] %s %s"):format(stamp, message))
+	state.logLines[#state.logLines + 1] = stamp .. "  " .. message
+	while #state.logLines > 40 do table.remove(state.logLines, 1) end
+	if ui.logLabel then
+		ui.logLabel.Text = stamp .. "  " .. message
+		ui.logLabel.TextColor3 = COLOR[tone or "muted"] or COLOR.muted
+	end
+	if ui.logDot then
+		ui.logDot.BackgroundColor3 = COLOR[tone or "dim"] or COLOR.dim
+	end
+end
+
+local function setStatus(text, tone)
+	if ui.statusPill then
+		ui.statusPill.Text = tostring(text or "")
+		ui.statusPill.TextColor3 = COLOR[tone or "muted"] or COLOR.muted
+	end
+end
+
+local function setPhase(text, tone)
+	state.phase = tostring(text or "idle")
+	setStatus(state.phase, tone or "green")
+end
+
+local refreshDash, refreshStealRows, refreshPackList, refreshMoveRows
+local refreshRoute, refreshAmbient
+
+local function putError(text)
+	state.lastError = tostring(text or "")
+	state.lastErrorAt = os.clock()
+	state.counts.fails = state.counts.fails + 1
+	log("error · " .. clip(state.lastError, 90), "red")
+	if refreshDash then refreshDash() end
+end
+
+-- ============================================================
+-- 5. MOVEMENT — verified hops, adaptive pace, snap-back guard
+-- ============================================================
+local move = {
+	pace = 0.6,
+	minPace = 0.15,
+	step = 150,
+	singleMax = 200,
+	rate = 900,
+	rampHops = 12,
+	rampGain = 1.12,
+	snapFactor = 0.55,
+	snapWindow = 1.0,
+	snaps = 0,
+	hops = 0,
+	blocked = 0,
+	clean = 0,
+	lastHop = nil,
+	lastStatus = "idle",
+	adaptive = true,
+	testing = false,
+	testResults = {},
+	lastTest = 0,
+}
+
+local rayParams = nil
+do
+	local ok, rp = pcall(function() return RaycastParams.new() end)
+	if ok and rp then
+		rayParams = rp
+		local okF = pcall(function() rp.FilterType = Enum.RaycastFilterType.Exclude end)
+		if not okF then pcall(function() rp.FilterType = Enum.RaycastFilterType.Blacklist end) end
+	end
+end
+
+local function setRayFilter()
+	if not rayParams then return end
+	local char = getChar()
+	pcall(function() rayParams.FilterDescendantsInstances = char and { char } or {} end)
+end
+
+local function ground(pos)
+	if not rayParams then return pos end
+	setRayFilter()
+	local hit = nil
+	pcall(function()
+		hit = workspace:Raycast(Vector3.new(pos.X, pos.Y + 80, pos.Z), Vector3.new(0, -800, 0), rayParams)
+	end)
+	if hit then
+		local ok, p = pcall(function() return hit.Position end)
+		if ok and p then return Vector3.new(p.X, p.Y + 3.4, p.Z) end
+	end
+	return pos
+end
+
+local budget = {}
+
+local function charge(distance)
+	local now = os.clock()
+	local keep = {}
+	for _, h in ipairs(budget) do
+		if now - h.t <= 1.0 then keep[#keep + 1] = h end
+	end
+	budget = keep
+	local used = 0
+	for _, h in ipairs(budget) do used = used + h.d end
+	if used + distance > move.rate * move.pace then return false end
+	budget[#budget + 1] = { t = now, d = distance }
+	return true
+end
+
+local function flatDist(a, b)
+	return Vector3.new(b.X - a.X, 0, b.Z - a.Z).Magnitude
+end
+
+local function snapCheck()
+	if not move.adaptive then return end
+	local r = getHRP()
+	local lh = move.lastHop
+	if not (r and lh) then return end
+	if os.clock() - lh.t > move.snapWindow then return end
+	local toD = (r.Position - lh.to).Magnitude
+	local fromD = (r.Position - lh.from).Magnitude
+	if toD > lh.step * 0.6 and fromD < lh.step * 0.5 then
+		move.snaps = move.snaps + 1
+		move.clean = 0
+		move.pace = math.max(move.minPace, move.pace * move.snapFactor)
+		move.lastHop = nil
+		move.lastStatus = ("snap-back %d · pace %.2f"):format(move.snaps, move.pace)
+		state.lastSnapAt = os.clock()
+		state.lastSnapText = ("snap-back #%d · pace lowered to %.2f"):format(move.snaps, move.pace)
+		log(state.lastSnapText, "amber")
+		task.wait(0.06)
+	end
+end
+
+local function doHop(target, step, sidestep)
+	local r = getHRP()
+	if not r then return "lost" end
+	local flat = Vector3.new(target.X - r.Position.X, 0, target.Z - r.Position.Z)
+	if flat.Magnitude < 0.01 then return "ok" end
+	local dir = flat.Unit
+	local destFlat = Vector3.new(r.Position.X + dir.X * step, r.Position.Y + 4, r.Position.Z + dir.Z * step)
+	if sidestep then
+		destFlat = destFlat + Vector3.new(-dir.Z, 0, dir.X) * 40
+	end
+	local dest = ground(destFlat)
+	local before = r.Position
+	pcall(function()
+		r.AssemblyLinearVelocity = Vector3.zero
+		r.CFrame = CFrame.lookAt(dest, dest + Vector3.new(dir.X, 0, dir.Z))
+	end)
+	pcall(function() RunService.Heartbeat:Wait() end)
+	local after = getHRP()
+	if not after then return "lost" end
+	local moved = (after.Position - before).Magnitude
+	if moved < step * 0.35 then return "blocked" end
+	move.hops = move.hops + 1
+	move.clean = move.clean + 1
+	move.lastHop = { from = before, to = after.Position, step = step, t = os.clock() }
+	if move.adaptive and move.clean >= move.rampHops and move.pace < 1 then
+		move.pace = math.min(1, move.pace * move.rampGain)
+		move.clean = 0
+	end
+	return "ok"
+end
+
+local function walkTo(target, opts)
+	opts = opts or {}
+	local arrive = opts.arrive or 6
+	local maxTime = opts.maxTime or 30
+	local stopWhen = opts.stopWhen
+	local t0 = os.clock()
+	local stuckAt = os.clock()
+	local lastPos = nil
+	while os.clock() - t0 < maxTime do
+		local r, h = getHRP(), getHum()
+		if not (r and h) then return false, "no_character" end
+		if stopWhen and stopWhen() then return true, "stopped" end
+		if flatDist(r.Position, target) <= arrive then
+			move.lastStatus = "walked"
+			return true, "walked"
+		end
+		pcall(function() h:MoveTo(target) end)
+		task.wait(0.1)
+		local r2 = getHRP()
+		if r2 then
+			if not lastPos or (r2.Position - lastPos).Magnitude > 0.5 then
+				lastPos = r2.Position
+				stuckAt = os.clock()
+			elseif os.clock() - stuckAt > 1.2 then
+				pcall(function()
+					h.Jump = true
+					h:ChangeState(Enum.HumanoidStateType.Jumping)
+				end)
+				stuckAt = os.clock()
+			end
+		end
+	end
+	move.lastStatus = "walk timeout"
+	return false, "timeout"
+end
+
+local function travelTo(target, opts)
+	opts = opts or {}
+	local arrive = opts.arrive or 7
+	local maxTime = opts.maxTime or 30
+	local stopWhen = opts.stopWhen
+	local t0 = os.clock()
+	local blocked = 0
+	local side = false
+	move.lastStatus = "travel"
+	while os.clock() - t0 < maxTime do
+		local r, h = getHRP(), getHum()
+		if not (r and h) then move.lastStatus = "no character"; return false, "no_character" end
+		if stopWhen and stopWhen() then move.lastStatus = "stopped"; return true, "stopped" end
+		if (tonumber(h.Health) or 0) <= 0 then move.lastStatus = "dead"; return false, "dead" end
+		snapCheck()
+		local dist = flatDist(r.Position, target)
+		if dist <= arrive then
+			move.lastHop = nil
+			pcall(function()
+				r.AssemblyLinearVelocity = Vector3.zero
+				r.CFrame = CFrame.new(ground(Vector3.new(target.X, r.Position.Y, target.Z)))
+			end)
+			pcall(function() h:MoveTo(Vector3.new(target.X, r.Position.Y, target.Z)) end)
+			move.lastStatus = "arrived"
+			return true, "arrived"
+		end
+		if r.Position.Y < -200 then
+			move.lastStatus = "fell"
+			pcall(function() r.CFrame = CFrame.new(ground(target)) end)
+			task.wait(0.08)
+			return false, "fell"
+		end
+		local step = math.min(dist, move.step * move.pace, move.singleMax * move.pace)
+		if step < 2 then step = math.min(dist, 2) end
+		if not charge(step) then
+			task.wait()
+		else
+			local hopState = doHop(target, step, side)
+			side = false
+			if hopState == "lost" then move.lastStatus = "character lost"; return false, "lost" end
+			if hopState == "blocked" then
+				blocked = blocked + 1
+				move.blocked = move.blocked + 1
+				if blocked >= 2 then side = true; blocked = 0 end
+				if move.blocked >= 6 then
+					return walkTo(target, { arrive = arrive, stopWhen = stopWhen, maxTime = math.max(5, maxTime - (os.clock() - t0)) })
+				end
+			else
+				blocked = 0
+			end
+		end
+	end
+	move.lastStatus = "timeout"
+	return false, "timeout"
+end
+
+-- ---- snap-back speed test (MovementScanner logic) --------------------------
+local SNAP_TEST_STEPS = { 200, 150, 120, 100, 75, 50, 30, 15, 8 }
+
+local function restorePos(pos)
+	local r = getHRP()
+	if r then
+		pcall(function()
+			r.AssemblyLinearVelocity = Vector3.zero
+			r.AssemblyAngularVelocity = Vector3.zero
+			r.CFrame = CFrame.new(ground(pos))
+		end)
+	end
+	task.wait(0.1)
+end
+
+local function pickTestDir()
+	local r = getHRP()
+	if not r then return Vector3.new(1, 0, 0) end
+	local dirs = {
+		Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0), Vector3.new(0, 0, 1), Vector3.new(0, 0, -1),
+		Vector3.new(0.707, 0, 0.707), Vector3.new(-0.707, 0, 0.707),
+		Vector3.new(0.707, 0, -0.707), Vector3.new(-0.707, 0, -0.707),
+	}
+	local best, bestFree = dirs[1], -1
+	if rayParams then
+		setRayFilter()
+		for _, d in ipairs(dirs) do
+			local hit = nil
+			pcall(function() hit = workspace:Raycast(r.Position, d * 650, rayParams) end)
+			local free = 650
+			if hit then
+				pcall(function() free = (hit.Position - r.Position).Magnitude end)
+			end
+			if free > bestFree then best, bestFree = d, free end
+		end
+	end
+	return best.Unit
+end
+
+local function verdictFor(dist, maxD, finalD)
+	if maxD < dist * 0.25 then return "FAIL" end
+	if finalD >= dist * 0.6 then return "OK" end
+	if maxD >= dist * 0.5 and finalD < maxD * 0.6 then return "SNAP" end
+	return "PARTIAL"
+end
+
+local function runSnapTest()
+	if move.testing or state.busy then
+		log("snap test busy — try again when idle", "amber")
+		return
+	end
+	local r0 = getHRP()
+	if not r0 then
+		log("no character for the snap test", "red")
+		return
+	end
+	move.testing = true
+	state.testText = "testing snap-back speed…"
+	if refreshMoveRows then refreshMoveRows() end
+	task.spawn(function()
+		local startPos = r0.Position
+		local dir = pickTestDir()
+		local results = {}
+		local bestStep = nil
+		log("snap test · hop sizes " .. tostring(#SNAP_TEST_STEPS), "cyan")
+		for _, dist in ipairs(SNAP_TEST_STEPS) do
+			restorePos(startPos)
+			local r = getHRP()
+			if r then
+				local before = r.Position
+				local okCall = pcall(function()
+					local dest = ground(Vector3.new(before.X + dir.X * dist, before.Y + 4, before.Z + dir.Z * dist))
+					r.AssemblyLinearVelocity = Vector3.zero
+					r.CFrame = CFrame.lookAt(dest, dest + Vector3.new(dir.X, 0, dir.Z))
+				end)
+				local maxD, finalD = 0, 0
+				for _, dt in ipairs({ 0.12, 0.18, 0.25, 0.3 }) do
+					task.wait(dt)
+					local cur = getHRP()
+					if not cur then break end
+					local d = (cur.Position - before).Magnitude
+					if d > maxD then maxD = d end
+					finalD = d
+				end
+				local verdict = okCall and verdictFor(dist, maxD, finalD) or "ERROR"
+				results[#results + 1] = { dist = dist, maxD = maxD, finalD = finalD, verdict = verdict }
+				log(("step %-4d max %-5.0f final %-5.0f %s"):format(dist, maxD, finalD, verdict),
+					verdict == "OK" and "green" or (verdict == "SNAP" and "amber" or "muted"))
+				if verdict == "OK" and not bestStep then bestStep = dist end
+			end
+		end
+		restorePos(startPos)
+		move.testResults = results
+		move.lastTest = os.clock()
+		move.testing = false
+		if bestStep then
+			move.step = bestStep
+			move.pace = 0.6
+			move.clean = 0
+			state.testText = ("safe step %d studs"):format(bestStep)
+			log("snap test done · safe hop step = " .. tostring(bestStep) .. " studs", "green")
+		else
+			move.step = 15
+			state.testText = "no OK step — using 15"
+			log("snap test done · no clean step, lowering to 15", "amber")
+		end
+		if refreshMoveRows then refreshMoveRows() end
+	end)
+end
+
+-- ============================================================
+-- 6. STEAL CYCLE + FARM ACTIONS
+-- ============================================================
+local function callRemoteInst(inst, ...)
+	if not inst then return false, "missing remote" end
+	local up = table.unpack or unpack
+	local n = select("#", ...)
+	local args = { ... }
+	local isFn = false
+	pcall(function() isFn = inst:IsA("RemoteFunction") end)
+	local packed = { pcall(function()
+		if isFn then
+			return inst:InvokeServer(up(args, 1, n))
+		end
+		inst:FireServer(up(args, 1, n))
+	end) }
+	if packed[1] ~= true then return false, tostring(packed[2] or "error") end
+	if isFn then
+		local r = packed[2]
+		if r == nil then return true, "ok" end
+		if type(r) == "string" then return true, clip(r, 60) end
+		return true, tostring(r)
+	end
+	return true, "fired"
+end
+
+local function callPath(path, ...)
+	local inst = findRemote(path)
+	if not inst then return false, "missing " .. tostring(path) end
+	return callRemoteInst(inst, ...)
+end
+
+local function sellHeldNow()
+	local ok, res = callPath("Economy.SellHeld")
+	if ok then return true, res end
+	local ok2, res2 = callPath("Economy.SellInventory")
+	if ok2 then return true, res2 end
+	return false, tostring(res or res2)
+end
+
+local function claimAllNow()
+	local got, okCount = {}, 0
+	for _, path in ipairs({ "Daily.Claim", "FreeGift.Claim", "Offline.Claim", "Index.ClaimReward" }) do
+		local inst = findRemote(path)
+		if inst then
+			local ok, res = callRemoteInst(inst)
+			if ok then
+				okCount = okCount + 1
+				got[#got + 1] = tostring(path) .. "=" .. tostring(res)
+			else
+				got[#got + 1] = tostring(path) .. "!" .. clip(res, 30)
+			end
+		end
+	end
+	if okCount > 0 then state.counts.claims = state.counts.claims + 1 end
+	if #got == 0 then return false, "no claim remotes" end
+	return okCount > 0, table.concat(got, " · ")
+end
+
+local function tapNow()
+	local ok, res = callPath("Treadmill.AutoTap")
+	if ok then state.counts.taps = state.counts.taps + 1 end
+	return ok, res
+end
+
+local function rebirthNow()
+	local ok, res = callPath("Rebirth.Request")
+	if ok then state.counts.rebirths = state.counts.rebirths + 1 end
+	return ok, res
+end
+
+local function firePrompt(prompt)
+	if not prompt or not prompt.Parent then return false end
+	pcall(function()
+		prompt.Enabled = true
+		prompt.MaxActivationDistance = math.max(tonumber(prompt.MaxActivationDistance) or 10, 12)
+		prompt.RequiresLineOfSight = false
+	end)
+	local fire = getFn("fireproximityprompt")
+	if fire then
+		local ok = pcall(fire, prompt)
+		if ok then return true end
+	end
+	local hold = 0
+	pcall(function() hold = tonumber(prompt.HoldDuration) or 0 end)
+	local okB = pcall(function() prompt:InputHoldBegin() end)
+	if not okB then return false end
+	task.wait(math.max(hold, 0.1) + 0.1)
+	pcall(function() prompt:InputHoldEnd() end)
+	return true
+end
+
+local function grabPack(entry)
+	local model = entry and entry.model
+	if not model or not model.Parent then return false, "gone" end
+	local prompt = entry.stealPrompt or stealPromptOf(model)
+	entry.stealPrompt = prompt
+	if prompt then firePrompt(prompt) end
+	local t0 = os.clock()
+	local tries = 0
+	while os.clock() - t0 < 2.5 do
+		local carrying, why = isCarrying()
+		state.carry = carrying
+		if carrying then return true, why end
+		if not model.Parent then
+			task.wait(0.1)
+			local c2, why2 = isCarrying()
+			if c2 then return true, why2 end
+			return true, "pack_removed"
+		end
+		tries = tries + 1
+		if (tries == 3 or tries == 6) and prompt and prompt.Parent then firePrompt(prompt) end
+		task.wait(0.12)
+	end
+	return false, "not_confirmed"
+end
+
+local function placePromptNear(pos)
+	if not pos then return nil end
+	local best, bestDist = nil, 30
+	pcall(function()
+		local root = workspace:FindFirstChild("Plots")
+		if not root then return end
+		for _, d in ipairs(root:GetDescendants()) do
+			if d:IsA("ProximityPrompt") then
+				local text = promptText(d)
+				if text:find("place", 1, true) or text:find("drop", 1, true)
+					or text:find("deposit", 1, true) or text:find("store", 1, true) then
+					local part = d.Parent
+					if part and part:IsA("BasePart") then
+						local dist = (part.Position - pos).Magnitude
+						if dist < bestDist then best, bestDist = d, dist end
+					end
+				end
+			end
+		end
+	end)
+	return best
+end
+
+local function deliverPack(entry, base)
+	if not base or not base.position then return false, "no_base" end
+	local slotPos = base.position
+	if type(base.slots) == "table" then
+		for _, s in ipairs(base.slots) do
+			if not s.occupied then slotPos = s.position; break end
+		end
+	end
+	local remote = findRemote("Packs.PlaceOwned")
+	if not remote then remote = findRemote("Packs.Place") end
+	if remote then
+		local payload = { Position = slotPos, PackId = entry and entry.id }
+		local ok = pcall(function()
+			if remote:IsA("RemoteFunction") then
+				remote:InvokeServer(payload)
+			else
+				remote:FireServer(payload)
+			end
+		end)
+		if ok then
+			local t0 = os.clock()
+			while os.clock() - t0 < 2.5 do
+				local carrying = isCarrying()
+				state.carry = carrying
+				if not carrying then return true, "placed_remote" end
+				task.wait(0.12)
+			end
+			return false, "remote_not_confirmed"
+		end
+	end
+	local prompt = placePromptNear(slotPos)
+	if prompt then
+		firePrompt(prompt)
+		local t0 = os.clock()
+		while os.clock() - t0 < 2.5 do
+			local carrying = isCarrying()
+			state.carry = carrying
+			if not carrying then return true, "placed_prompt" end
+			task.wait(0.12)
+		end
+	end
+	return false, "no_place_path"
+end
+
+local function pickBest(entries)
+	for _, e in ipairs(entries or {}) do
+		if e.model and e.model.Parent then return e end
+	end
+	return nil
+end
+
+local function stealEntry(entry)
+	if not entry or not entry.model or not entry.model.Parent then return false, "no_pack" end
+	state.target = entry
+	state.targetText = ("%s · luck %s · %s"):format(
+		tostring(entry.name), tostring(entry.luck), entry.stage and tostring(entry.stage) or "?")
+	setPhase("stealing", "cyan")
+	state.task = "travel to pack"
+	local okT, whyT = travelTo(entry.position, {
+		arrive = 6,
+		stopWhen = function() return entry.model == nil or entry.model.Parent == nil end,
+	})
+	log(("travel to %s: %s"):format(tostring(entry.name), tostring(whyT)), okT and "green" or "amber")
+	if not okT and entry.model and entry.model.Parent then
+		return false, "travel_" .. tostring(whyT)
+	end
+	if not (entry.model and entry.model.Parent) then return false, "pack_gone" end
+	state.task = "steal prompt"
+	local okG, whyG = grabPack(entry)
+	log(("grab %s: %s"):format(tostring(entry.name), tostring(whyG)), okG and "green" or "amber")
+	if not okG then return false, "grab_" .. tostring(whyG) end
+	state.counts.steals = state.counts.steals + 1
+	setPhase("carrying", "cyan")
+	state.task = "travel home"
+	local base = ownBase(true)
+	if not base or not base.position then return false, "no_base" end
+	state.baseText = ("%s · %s"):format(tostring(base.name), tostring(base.strategy))
+	local okH, whyH = travelTo(base.position, {
+		arrive = 8,
+		stopWhen = function() return not isCarrying() end,
+	})
+	log(("travel home: %s"):format(tostring(whyH)), okH and "green" or "amber")
+	if not isCarrying() then
+		if okH then
+			state.counts.placed = state.counts.placed + 1
+			return true, "placed_early"
+		end
+		return false, "carry_lost"
+	end
+	if not okH then return false, "return_" .. tostring(whyH) end
+	state.task = "place at base"
+	setPhase("placing", "cyan")
+	local okP, whyP = deliverPack(entry, base)
+	log(("place: %s"):format(tostring(whyP)), okP and "green" or "amber")
+	if not okP then return false, whyP end
+	state.counts.placed = state.counts.placed + 1
+	if state.sellOn then
+		local okS, whyS = sellHeldNow()
+		if okS then
+			state.counts.sells = state.counts.sells + 1
+			log("sell · " .. tostring(whyS), "green")
+		end
+	end
+	if state.equipOn then
+		local inst = findRemote("Packs.EquipBest")
+		if inst then pcall(function() inst:InvokeServer() end) end
+	end
+	return true, whyP
+end
+
+local function runStealCycle()
+	if state.busy then return false, "busy" end
+	state.busy = true
+	local ok, err = pcall(function()
+		setPhase("scanning", "cyan")
+		state.task = "stream zones + scan packs"
+		local streamed = streamAllZones()
+		local entries = scanPacks(false)
+		if #entries == 0 then entries = scanPacks(true) end
+		state.packs = entries
+		state.scannedAt = os.clock()
+		state.zones = streamed
+		if refreshPackList then refreshPackList() end
+		if #entries == 0 then
+			state.lastResult = "no packs found"
+			log("no packs found — streaming may hide them; try SCAN ALL", "amber")
+			return
+		end
+		local target = pickBest(entries)
+		if not target then
+			state.lastResult = "no target"
+			return
+		end
+		state.task = "steal " .. tostring(target.name)
+		local okS, whyS = stealEntry(target)
+		state.lastResult = tostring(whyS or "?")
+		if okS then
+			log("cycle done · " .. tostring(whyS), "green")
+			setPhase("idle", "green")
+		else
+			putError("cycle failed · " .. tostring(whyS))
+			setPhase("idle", "amber")
+		end
+	end)
+	state.busy = false
+	if not ok then
+		putError("cycle crashed · " .. tostring(err))
+		setPhase("idle", "red")
+	end
+	if refreshDash then refreshDash() end
+	return ok, err
+end
+
+
+-- ============================================================
+-- 7. UI KIT + WIDGETS
+-- ============================================================
+local function new(class, props)
+	local obj = Instance.new(class)
+	if props then
+		for k, v in pairs(props) do
+			obj[k] = v
+		end
+	end
+	return obj
+end
+
+local function corner(obj, radius)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, radius or 8)
+	c.Parent = obj
+	return c
+end
+
+local function stroke(obj, color, thickness)
+	local s = Instance.new("UIStroke")
+	s.Thickness = thickness or 1
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Color = color or COLOR.line
+	s.Parent = obj
+	return s
+end
+
+local function tween(obj, props, duration)
+	local info = TweenInfo.new(duration or 0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+	local tw = TweenService:Create(obj, info, props)
+	tw:Play()
+	return tw
+end
+
+local function gradient(obj, from, to)
+	local ok, g = pcall(function() return Instance.new("UIGradient") end)
+	if ok and g then
+		local okC = pcall(function()
+			g.Color = ColorSequence.new(from or COLOR.cyan, to or COLOR.violet)
+		end)
+		if okC then
+			g.Parent = obj
+			return g
+		end
+	end
+	return nil
+end
+
+local function autoCanvas(scroll, layout)
+	local function update()
+		scroll.CanvasSize = UDim2.new(0, scroll.AbsoluteSize.X, 0, layout.AbsoluteContentSize.Y)
+	end
+	layout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(update)
+	scroll:GetPropertyChangedSignal("AbsoluteSize"):Connect(update)
+	update()
+	return update
+end
+
+local function buildSwitch(parent, yCenter)
+	local track = new("TextButton", {
+		Parent = parent,
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -12, 0, yCenter or 23),
+		Size = UDim2.fromOffset(46, 24),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.off,
+		Text = "",
+	})
+	corner(track, 12)
+	stroke(track, COLOR.line, 1)
+	local knob = new("Frame", {
+		Parent = track,
+		Position = UDim2.fromOffset(3, 3),
+		Size = UDim2.fromOffset(18, 18),
+		BackgroundTransparency = 0, BorderSizePixel = 0,
+		BackgroundColor3 = COLOR.text,
+	})
+	corner(knob, 9)
+	local sw = { track = track, knob = knob, on = false }
+	function sw.set(on)
+		sw.on = on == true
+		track.BackgroundColor3 = sw.on and COLOR.green or COLOR.off
+		knob.BackgroundColor3 = sw.on and COLOR.bg or COLOR.text
+		knob.Position = UDim2.fromOffset(sw.on and 25 or 3, 3)
+	end
+	sw.set(false)
+	return sw
+end
+
+local function addToggleRow(parent, order, def)
+	local card = new("Frame", {
+		Parent = parent, Name = "Card", LayoutOrder = order,
+		Size = UDim2.fromOffset(CARD_W, 46),
+		BackgroundTransparency = 0, BorderSizePixel = 0,
+		BackgroundColor3 = COLOR.surface,
+	})
+	corner(card, 8)
+	stroke(card, COLOR.line, 1)
+	new("TextLabel", {
+		Parent = card, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 5),
+		Size = UDim2.fromOffset(320, 17),
+		Font = Enum.Font.GothamSemibold, TextSize = 13,
+		Text = def.title, TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = COLOR.text,
+	})
+	def.subLabel = new("TextLabel", {
+		Parent = card, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 25),
+		Size = UDim2.fromOffset(326, 13),
+		Font = Enum.Font.Code, TextSize = 9,
+		Text = def.sub, TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = COLOR.muted,
+	})
+	def.sw = buildSwitch(card, 23)
+	def.sw.track.Activated:Connect(function()
+		local nextVal = not def.get()
+		def.set(nextVal)
+		def.sw.set(nextVal)
+		if def.after then pcall(def.after, nextVal) end
+		if refreshStealRows then refreshStealRows() end
+		if refreshMoveRows then refreshMoveRows() end
+	end)
+	def.sw.set(def.get())
+	return card
+end
+
+local function addStatRow(parent, order, label)
+	local card = new("Frame", {
+		Parent = parent, Name = "Card", LayoutOrder = order,
+		Size = UDim2.fromOffset(CARD_W, 28),
+		BackgroundTransparency = 0, BorderSizePixel = 0,
+		BackgroundColor3 = COLOR.surface,
+	})
+	corner(card, 7)
+	new("TextLabel", {
+		Parent = card, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 7),
+		Size = UDim2.fromOffset(110, 14),
+		Font = Enum.Font.Code, TextSize = 9,
+		Text = label, TextXAlignment = Enum.TextXAlignment.Left,
+		TextColor3 = COLOR.dim,
+	})
+	return new("TextLabel", {
+		Parent = card, BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -12, 0, 6),
+		Size = UDim2.fromOffset(266, 16),
+		Font = Enum.Font.Code, TextSize = 10,
+		Text = "-", TextXAlignment = Enum.TextXAlignment.Right,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = COLOR.text,
+	})
+end
+
+-- ---- button press helpers (PlayerGui buttons) -------------------------------
+local function buttonText(btn)
+	local parts = {}
+	local ok, own = pcall(function() return btn.Text end)
+	if ok and type(own) == "string" and own ~= "" then parts[#parts + 1] = own end
+	local okD, descs = pcall(function() return btn:GetDescendants() end)
+	if okD and descs then
+		local added = 0
+		for _, d in ipairs(descs) do
+			if added >= 4 then break end
+			pcall(function()
+				if d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("TextBox") then
+					if type(d.Text) == "string" and d.Text ~= "" then
+						parts[#parts + 1] = d.Text
+						added = added + 1
+					end
+				end
+			end)
+		end
+	end
+	return table.concat(parts, " ")
+end
+
+local function guiRoot()
+	if not LP then return nil end
+	local ok, pg = pcall(function() return LP:FindFirstChild("PlayerGui") end)
+	if ok and pg then return pg end
+	return nil
+end
+
+local function signalConnections(signal)
+	local fn = getFn("getconnections")
+	if not fn or not signal then return nil end
+	local ok, conns = pcall(fn, signal)
+	if ok and type(conns) == "table" then return conns end
+	return nil
+end
+
+local function pressButton(btn)
+	if not btn or not btn.Parent then return false, "button gone" end
+	local signals = {}
+	for _, sigName in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down", "MouseButton1Up" }) do
+		local ok, sig = pcall(function() return btn[sigName] end)
+		if ok and sig then signals[#signals + 1] = { name = sigName, sig = sig } end
+	end
+	local chosen, best = nil, 0
+	for _, s in ipairs(signals) do
+		local conns = signalConnections(s.sig)
+		if conns and #conns > best then
+			best = #conns
+			chosen = s
+		end
+	end
+	local firesignal = getFn("firesignal")
+	if chosen then
+		if firesignal and pcall(firesignal, chosen.sig) then return true end
+		local conns = signalConnections(chosen.sig) or {}
+		local any = false
+		for _, conn in ipairs(conns) do
+			local fn = conn.Function
+			if type(fn) == "function" and pcall(fn) then any = true end
+		end
+		if any then return true end
+	end
+	if firesignal then
+		for _, s in ipairs(signals) do
+			if pcall(firesignal, s.sig) then return true end
+		end
+	end
+	return false, "no click handler"
+end
+
+local function collectButtons()
+	local out = {}
+	local pg = guiRoot()
+	if not pg then return out end
+	local ok, descs = pcall(function() return pg:GetDescendants() end)
+	if not ok or not descs then return out end
+	for _, inst in ipairs(descs) do
+		local okB, isButton = pcall(function() return inst:IsA("TextButton") or inst:IsA("ImageButton") end)
+		if okB and isButton then
+			local name = "?"
+			pcall(function() name = tostring(inst.Name) end)
+			local screen = "PlayerGui"
+			local p = inst.Parent
+			local depth = 0
+			while p and p ~= pg and depth < 12 do
+				local okS, isScreen = pcall(function() return p:IsA("ScreenGui") end)
+				if okS and isScreen then
+					pcall(function() screen = tostring(p.Name) end)
+					break
+				end
+				p = p.Parent
+				depth = depth + 1
+			end
+			out[#out + 1] = {
+				inst = inst,
+				name = name,
+				path = fullPath(inst),
+				screen = screen,
+				text = buttonText(inst),
+			}
+		end
+	end
+	table.sort(out, function(a, b)
+		if a.screen ~= b.screen then return tostring(a.screen) < tostring(b.screen) end
+		return tostring(a.path) < tostring(b.path)
+	end)
+	return out
+end
+
+-- ============================================================
+-- 8. SUB-TAB VIEWS
+-- ============================================================
+local openSheet, closeSheet, doFire, copyReport
+local refreshRemotes, refreshUiList, copyDashReport, parseArgs, describeValue
+
+local function scrollList(parent, name, height)
+	local view = new("ScrollingFrame", {
+		Parent = parent, Name = name,
+		BackgroundTransparency = 1, BorderSizePixel = 0,
+		Position = UDim2.fromOffset(0, HEAD_H),
+		Size = UDim2.fromOffset(BASE_W, height or LIST_H),
+		CanvasSize = UDim2.new(0, 0, 0, 0),
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		ScrollBarThickness = 3, ScrollBarImageTransparency = 0.4,
+		ScrollBarImageColor3 = COLOR.muted,
+		ClipsDescendants = true,
+	})
+	local layout = new("UIListLayout", { Parent = view })
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.FillDirection = Enum.FillDirection.Vertical
+	layout.Padding = UDim.new(0, 5)
+	layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	return view, autoCanvas(view, layout)
+end
+
+local function emptyLabel(view, text)
+	return new("TextLabel", {
+		Parent = view, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(20, HEAD_H + 30),
+		Size = UDim2.fromOffset(BASE_W - 40, 60),
+		Font = Enum.Font.Gotham, TextSize = 13, TextWrapped = true,
+		Text = text, TextXAlignment = Enum.TextXAlignment.Center,
+		TextColor3 = COLOR.muted,
+	})
+end
+
+-- ---- STEAL view ---------------------------------------------------------------
+local stealDefs = {
+	{
+		key = "steal", title = "Auto steal · best luck",
+		sub = "Scan zones → best luck pack → steal → carry → place at your base",
+		get = function() return state.stealOn end,
+		set = function(v)
+			state.stealOn = v
+			log(v and "auto steal ON" or "auto steal OFF", v and "green" or "muted")
+		end,
+	},
+	{
+		key = "sell", title = "Auto sell",
+		sub = "Economy.SellHeld after each placement (SellInventory fallback)",
+		get = function() return state.sellOn end,
+		set = function(v)
+			state.sellOn = v
+			log(v and "auto sell ON" or "auto sell OFF", v and "green" or "muted")
+		end,
+	},
+	{
+		key = "claim", title = "Auto claim",
+		sub = "Daily · Free gift · Offline · Index reward — one pass, 30s cooldown",
+		get = function() return state.claimOn end,
+		set = function(v)
+			state.claimOn = v
+			state.nextClaimAt = 0
+			log(v and "auto claim ON" or "auto claim OFF", v and "green" or "muted")
+		end,
+	},
+	{
+		key = "tap", title = "Treadmill autotap",
+		sub = "Fires Treadmill.AutoTap every 0.4s",
+		get = function() return state.tapOn end,
+		set = function(v)
+			state.tapOn = v
+			state.nextTapAt = 0
+			log(v and "treadmill autotap ON" or "treadmill autotap OFF", v and "green" or "muted")
+		end,
+	},
+	{
+		key = "equip", title = "Equip best pack",
+		sub = "Invokes Packs.EquipBest after placing the pack",
+		get = function() return state.equipOn end,
+		set = function(v)
+			state.equipOn = v
+			log(v and "equip best ON" or "equip best OFF", v and "green" or "muted")
+		end,
+	},
+	{
+		key = "rebirth", title = "Auto rebirth",
+		sub = "Invokes Rebirth.Request every 60s",
+		get = function() return state.rebirthOn end,
+		set = function(v)
+			state.rebirthOn = v
+			state.nextRebirthAt = 0
+			log(v and "auto rebirth ON" or "auto rebirth OFF", v and "green" or "muted")
+		end,
+	},
+}
+
+refreshStealRows = function()
+	for _, def in ipairs(stealDefs) do
+		if def.sw then def.sw.set(def.get()) end
+		if def.subLabel then
+			def.subLabel.TextColor3 = def.get() and COLOR.green or COLOR.muted
+		end
+	end
+end
+
+local function buildStealView(parent, order)
+	local actions = new("Frame", {
+		Parent = parent, BackgroundTransparency = 1, LayoutOrder = order or 1,
+		Size = UDim2.fromOffset(CARD_W, 40),
+	})
+	local stealBtn = new("TextButton", {
+		Parent = actions,
+		Position = UDim2.fromOffset(0, 3),
+		Size = UDim2.fromOffset(236, 34),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.cyan,
+		Font = Enum.Font.GothamBold, TextSize = 11, Text = "STEAL BEST NOW",
+		TextColor3 = COLOR.bg,
+	})
+	corner(stealBtn, 9)
+	stealBtn.Activated:Connect(function()
+		if state.busy then
+			log("steal run already busy", "amber")
+			return
+		end
+		runStealCycle()
+	end)
+	local stopBtn = new("TextButton", {
+		Parent = actions,
+		Position = UDim2.fromOffset(246, 3),
+		Size = UDim2.fromOffset(154, 34),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.raised,
+		Font = Enum.Font.GothamSemibold, TextSize = 10, Text = "STOP",
+		TextColor3 = COLOR.amber,
+	})
+	corner(stopBtn, 9)
+	stroke(stopBtn, COLOR.line, 1)
+	stopBtn.Activated:Connect(function()
+		for _, def in ipairs(stealDefs) do
+			if def.get() then def.set(false) end
+		end
+		refreshStealRows()
+		log("all toggles off — current step finishes", "amber")
+	end)
+	return actions
+end
+
+-- ---- PACKS view ---------------------------------------------------------------
+local packListOrder = 0
+
+local function packSubText(entry)
+	local parts = {}
+	parts[#parts + 1] = ("luck %s (%s)"):format(tostring(entry.luck), tostring(entry.luckSource))
+	if entry.rarity ~= nil then parts[#parts + 1] = tostring(entry.rarity) end
+	if entry.mutation ~= nil then parts[#parts + 1] = tostring(entry.mutation) end
+	parts[#parts + 1] = entry.stage and tostring(entry.stage) or "?"
+	if entry.placed then parts[#parts + 1] = "placed" end
+	parts[#parts + 1] = ("%dm"):format(math.floor(entry.distance or 0))
+	return table.concat(parts, " · ")
+end
+
+local function addPackRow(entry, order, rank)
+	local card = new("TextButton", {
+		Parent = ui.packList, Name = "Card", LayoutOrder = order,
+		Size = UDim2.fromOffset(CARD_W, 46),
+		BackgroundTransparency = 0, BorderSizePixel = 0,
+		BackgroundColor3 = COLOR.surface, AutoButtonColor = false, Text = "",
+	})
+	corner(card, 8)
+	stroke(card, rank == 1 and COLOR.green or COLOR.line, 1)
+	local luckBadge = new("TextLabel", {
+		Parent = card,
+		Position = UDim2.fromOffset(8, 7),
+		Size = UDim2.fromOffset(56, 15),
+		BackgroundTransparency = 0, BorderSizePixel = 0,
+		BackgroundColor3 = COLOR.raised,
+		Font = Enum.Font.Code, TextSize = 9,
+		Text = rank == 1 and "BEST" or ("#" .. tostring(rank)),
+		TextColor3 = rank == 1 and COLOR.green or COLOR.muted,
+	})
+	corner(luckBadge, 4)
+	new("TextLabel", {
+		Parent = card, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(70, 6),
+		Size = UDim2.fromOffset(CARD_W - 160, 17),
+		Font = Enum.Font.GothamSemibold, TextSize = 13,
+		Text = tostring(entry.name), TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = COLOR.text,
+	})
+	new("TextLabel", {
+		Parent = card, BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -10, 0, 8),
+		Size = UDim2.fromOffset(72, 14),
+		Font = Enum.Font.Code, TextSize = 9,
+		Text = "STEAL", TextXAlignment = Enum.TextXAlignment.Right,
+		TextColor3 = COLOR.cyan,
+	})
+	new("TextLabel", {
+		Parent = card, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(8, 26),
+		Size = UDim2.fromOffset(CARD_W - 16, 13),
+		Font = Enum.Font.Code, TextSize = 9,
+		Text = packSubText(entry), TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = COLOR.muted,
+	})
+	card.Activated:Connect(function()
+		if state.busy then
+			log("steal run already busy", "amber")
+			return
+		end
+		state.busy = true
+		task.spawn(function()
+			local ok, why = stealEntry(entry)
+			state.busy = false
+			state.lastResult = tostring(why or "?")
+			if ok then
+				log("steal " .. tostring(entry.name) .. " · " .. tostring(why), "green")
+				setPhase("idle", "green")
+			else
+				putError("steal " .. tostring(entry.name) .. " · " .. tostring(why))
+				setPhase("idle", "amber")
+			end
+			if refreshDash then refreshDash() end
+		end)
+	end)
+	return card
+end
+
+refreshPackList = function()
+	if not ui.packList or not ui.packsHead then return end
+	ui.packsHead.Text = ("%d packs · best %s"):format(#(state.packs or {}), state.packs[1] and tostring(state.packs[1].luck) or "-")
+	for _, child in ipairs(ui.packList:GetChildren()) do
+		if child.Name == "Card" then child:Destroy() end
+	end
+	local shown = 0
+	for index, entry in ipairs(state.packs or {}) do
+		if index > 60 then break end
+		shown = shown + 1
+		addPackRow(entry, index, index)
+	end
+	if ui.packsEmpty then
+		ui.packsEmpty.Visible = shown == 0
+		if shown == 0 then
+			ui.packsEmpty.Text = "Press SCAN to stream every zone and rank packs by luck."
+		end
+	end
+	if ui.updatePackCanvas then task.defer(ui.updatePackCanvas) end
+end
+
+-- ---- MOVE view -----------------------------------------------------------------
+refreshMoveRows = function()
+	if not ui.moveRows then return end
+	local rows = ui.moveRows
+	rows.mode.Text = "hop · verified"
+	rows.pace.Text = ("%.2f · step %d studs"):format(move.pace, math.floor(move.step * move.pace + 0.5))
+	rows.rate.Text = ("%d studs/s · ceiling %d"):format(math.floor(move.rate * move.pace + 0.5), move.rate)
+	rows.hops.Text = ("%d hops · %d clean"):format(move.hops, move.clean)
+	rows.snaps.Text = ("%d snap-backs · %d blocked"):format(move.snaps, move.blocked)
+	rows.step.Text = ("%d studs (max %d)"):format(math.floor(move.step), move.singleMax)
+	rows.test.Text = tostring(state.testText)
+	if rows.adaptiveSw then rows.adaptiveSw.set(move.adaptive) end
+end
+
+-- ============================================================
+-- 9. BUILD — window, sub-tab bar, views, log, sheet
+-- ============================================================
+local function fitWindow()
+	if not ui.root then return end
+	local vw, vh = 1280, 720
+	local camera = workspace.CurrentCamera
+	if camera then
+		local ok, size = pcall(function() return camera.ViewportSize end)
+		if ok and size then
+			vw = math.max(size.X, 1)
+			vh = math.max(size.Y, 1)
+		end
+	end
+	local s = math.min((vw * 0.94) / BASE_W, (vh * 0.92) / BASE_H)
+	if s > 1.25 then s = 1.25 end
+	if s < 0.55 then s = 0.55 end
+	if ui.scale then ui.scale.Scale = s end
+end
+
+local function setWindowVisible(v)
+	if not ui.root then return end
+	ui.root.Visible = v == true
+	if ui.bubble then ui.bubble.Visible = not (v == true) end
+end
+
+local tabRenderers = {}
+local function setTab(key)
+	ui.tab = key
+	for k, t in pairs(ui.tabs or {}) do
+		local on = k == key
+		t.btn.BackgroundTransparency = on and 0 or 1
+		t.btn.BackgroundColor3 = COLOR.raised
+		t.btn.TextColor3 = on and COLOR.cyan or COLOR.muted
+		if t.dot then
+			t.dot.BackgroundColor3 = on and COLOR.cyan or COLOR.dim
+			t.dot.Visible = on
+		end
+	end
+	if ui.stealView then ui.stealView.Visible = key == "steal" end
+	if ui.packsView then ui.packsView.Visible = key == "packs" end
+	if ui.moveView then ui.moveView.Visible = key == "move" end
+	if ui.remotesView then ui.remotesView.Visible = key == "remotes" end
+	if ui.uiView then ui.uiView.Visible = key == "ui" end
+	if ui.dashView then ui.dashView.Visible = key == "dash" end
+	if ui.sheet and ui.sheet.Visible then closeSheet() end
+	local render = tabRenderers[key]
+	if render then pcall(render) end
+end
+
+local function buildUI()
+	local root, gui, topbar, tabRow
+	if EMBED then
+		root = new("Frame", {
+			Parent = HOST.slot or HOST.root, Name = "PackView",
+			Position = UDim2.fromOffset(0, 0),
+			Size = UDim2.fromOffset(BASE_W, BASE_H - TOP_H - 1),
+			BackgroundTransparency = 1, BorderSizePixel = 0,
+			ClipsDescendants = true,
+		})
+		ui.root = root
+		ui.gui = root
+		tabRow = new("Frame", {
+			Parent = root, BackgroundTransparency = 1,
+			Position = UDim2.fromOffset(0, 0),
+			Size = UDim2.fromOffset(BASE_W, 33),
+		})
+		ui.topbar = tabRow
+	else
+		gui = new("ScreenGui")
+		gui.Name = "PackHub"
+		gui.ResetOnSpawn = false
+		gui.IgnoreGuiInset = true
+		gui.DisplayOrder = 1000002
+		pcall(function() if syn and syn.protect_gui then syn.protect_gui(gui) end end)
+		pcall(function() if protect_gui then protect_gui(gui) end end)
+		local parented = false
+		if type(gethui) == "function" then
+			local ok, hui = pcall(gethui)
+			if ok and hui then
+				gui.Parent = hui
+				parented = true
+			end
+		end
+		if not parented then
+			local ok = pcall(function() gui.Parent = service("CoreGui") end)
+			if not ok or gui.Parent == nil then
+				gui.Parent = LP:WaitForChild("PlayerGui")
+			end
+		end
+		ui.gui = gui
+
+		local bubble = new("TextButton", {
+			Parent = gui, Name = "PackBubble",
+			AnchorPoint = Vector2.new(0, 0.5),
+			Position = UDim2.new(0, 8, 0.5, 0),
+			Size = UDim2.fromOffset(98, 36),
+			BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+			BackgroundColor3 = COLOR.panel,
+			Text = "", Visible = false,
+		})
+		corner(bubble, 18)
+		stroke(bubble, COLOR.violet, 1)
+		local bdot = new("Frame", {
+			Parent = bubble, BackgroundTransparency = 0, BorderSizePixel = 0,
+			Position = UDim2.fromOffset(12, 14), Size = UDim2.fromOffset(8, 8),
+			BackgroundColor3 = COLOR.green,
+		})
+		corner(bdot, 4)
+		new("TextLabel", {
+			Parent = bubble, BackgroundTransparency = 1,
+			Position = UDim2.fromOffset(26, 10), Size = UDim2.fromOffset(66, 16),
+			Font = Enum.Font.GothamBold, TextSize = 11, Text = "PACK HUB",
+			TextColor3 = COLOR.text, TextXAlignment = Enum.TextXAlignment.Left,
+		})
+		bubble.Activated:Connect(function() setWindowVisible(true) end)
+		ui.bubble = bubble
+
+		root = new("Frame", {
+			Parent = gui, Name = "Window",
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.new(0.5, 0, 0.5, 0),
+			Size = UDim2.fromOffset(BASE_W, BASE_H),
+			BackgroundColor3 = COLOR.bg,
+			BorderSizePixel = 0, ClipsDescendants = true,
+		})
+		corner(root, 14)
+		stroke(root, COLOR.line, 1)
+		ui.root = root
+		ui.scale = new("UIScale", { Parent = root, Scale = 1 })
+
+		topbar = new("Frame", {
+			Parent = root, BackgroundTransparency = 1,
+			Position = UDim2.new(0, 0, 0, 0),
+			Size = UDim2.new(1, 0, 0, TOP_H),
+		})
+		ui.topbar = topbar
+		topbar.InputBegan:Connect(function(input)
+			if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+			ui.dragging = true
+			ui.dragStart = input.Position
+			ui.dragOrigin = root.Position
+		end)
+		local tile = new("Frame", {
+			Parent = topbar, Position = UDim2.fromOffset(10, 7),
+			Size = UDim2.fromOffset(26, 26), BackgroundTransparency = 0, BorderSizePixel = 0,
+			BackgroundColor3 = COLOR.cyan,
+		})
+		corner(tile, 8)
+		gradient(tile, COLOR.cyan, COLOR.violet)
+		new("TextLabel", {
+			Parent = tile, BackgroundTransparency = 1,
+			AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+			Size = UDim2.fromOffset(20, 20),
+			Font = Enum.Font.GothamBold, TextSize = 13, Text = "P",
+			TextColor3 = COLOR.bg, TextXAlignment = Enum.TextXAlignment.Center,
+		})
+		new("TextLabel", {
+			Parent = topbar, BackgroundTransparency = 1,
+			Position = UDim2.fromOffset(42, 12), Size = UDim2.fromOffset(110, 16),
+			Font = Enum.Font.GothamBold, TextSize = 12, Text = "PACK HUB",
+			TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.text,
+		})
+		local function winButton(glyph, offsetX, fn)
+			local b = new("TextButton", {
+				Parent = topbar, AnchorPoint = Vector2.new(1, 0.5),
+				Position = UDim2.new(1, offsetX, 0.5, 0), Size = UDim2.fromOffset(30, 30),
+				BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false,
+				Font = Enum.Font.Gotham, TextSize = 18, Text = glyph, TextColor3 = COLOR.muted,
+			})
+			corner(b, 8)
+			b.Activated:Connect(fn)
+			return b
+		end
+		winButton("–", -36, function() setWindowVisible(false) end)
+		winButton("×", -4, function() if ui.destroy then ui.destroy() end end)
+
+		tabRow = new("Frame", {
+			Parent = root, BackgroundTransparency = 1,
+			Position = UDim2.fromOffset(0, TOP_H + 2),
+			Size = UDim2.fromOffset(BASE_W, 28),
+		})
+		new("Frame", {
+			Parent = root, BackgroundTransparency = 0, BorderSizePixel = 0,
+			Position = UDim2.fromOffset(10, TOP_H), Size = UDim2.new(1, -20, 0, 1),
+			BackgroundColor3 = COLOR.line,
+		})
+	end
+
+	-- sub-tab row -----------------------------------------------------------------
+	ui.tabs = {}
+	local tabDefs = {
+		{ key = "steal", label = "STEAL", x = 8, w = 46 },
+		{ key = "packs", label = "PACKS", x = 58, w = 46 },
+		{ key = "move", label = "MOVE", x = 108, w = 40 },
+		{ key = "remotes", label = "REMOTES", x = 152, w = 62 },
+		{ key = "ui", label = "UI", x = 218, w = 26 },
+		{ key = "dash", label = "DASH", x = 248, w = 42 },
+	}
+	local tabY = EMBED and 3 or 0
+	for _, def in ipairs(tabDefs) do
+		local key = def.key
+		local btn = new("TextButton", {
+			Parent = tabRow,
+			Position = UDim2.fromOffset(def.x, tabY),
+			Size = UDim2.fromOffset(def.w, 26),
+			BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false,
+			BackgroundColor3 = COLOR.raised,
+			Font = Enum.Font.GothamSemibold, TextSize = 9,
+			Text = def.label, TextColor3 = COLOR.muted,
+		})
+		corner(btn, 7)
+		btn.Activated:Connect(function() setTab(key) end)
+		ui.tabs[key] = { btn = btn }
+	end
+
+	local pillY = EMBED and 16.5 or 14
+	ui.statusPill = new("TextLabel", {
+		Parent = tabRow,
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -10, 0, pillY),
+		Size = UDim2.fromOffset(54, 20),
+		BackgroundTransparency = 0, BorderSizePixel = 0,
+		BackgroundColor3 = COLOR.surface,
+		Font = Enum.Font.Code, TextSize = 9, Text = "IDLE",
+		TextColor3 = COLOR.muted,
+	})
+	corner(ui.statusPill, 6)
+	stroke(ui.statusPill, COLOR.line, 1)
+
+	local function makeView(key, name)
+		local v = new("Frame", {
+			Parent = root, Name = name, Visible = false, BackgroundTransparency = 1,
+			Position = UDim2.fromOffset(0, BODY_Y),
+			Size = UDim2.fromOffset(BASE_W, BODY_H),
+		})
+		ui[key] = v
+	end
+
+	-- STEAL view -------------------------------------------------------------------
+	makeView("stealView", "StealView")
+	new("TextLabel", {
+		Parent = ui.stealView, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 7), Size = UDim2.fromOffset(300, 14),
+		Font = Enum.Font.Code, TextSize = 10, Text = "STEAL · switches green ON · gray OFF",
+		TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.muted,
+	})
+	local stealList, stealCanvas = scrollList(ui.stealView, "StealList")
+	ui.stealList = stealList
+	ui.updateStealCanvas = stealCanvas
+	buildStealView(stealList, 1)
+	for i, def in ipairs(stealDefs) do
+		addToggleRow(stealList, i + 1, def)
+	end
+
+	-- PACKS view -------------------------------------------------------------------
+	makeView("packsView", "PacksView")
+	ui.packsHead = new("TextLabel", {
+		Parent = ui.packsView, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 7), Size = UDim2.fromOffset(300, 14),
+		Font = Enum.Font.Code, TextSize = 10, Text = "0 packs",
+		TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.text,
+	})
+	local scanAllBtn = new("TextButton", {
+		Parent = ui.packsView,
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0, HEAD_H / 2),
+		Size = UDim2.fromOffset(70, 24),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.raised,
+		Font = Enum.Font.GothamSemibold, TextSize = 9, Text = "SCAN",
+		TextColor3 = COLOR.cyan,
+	})
+	corner(scanAllBtn, 7)
+	stroke(scanAllBtn, COLOR.line, 1)
+	scanAllBtn.Activated:Connect(function()
+		if ui.scanning then return end
+		ui.scanning = true
+		ui.packsHead.Text = "scanning all zones…"
+		task.spawn(function()
+			local n = streamAllZones()
+			local entries = scanPacks(false)
+			if #entries == 0 then entries = scanPacks(true) end
+			state.packs = entries
+			state.scannedAt = os.clock()
+			state.zones = n
+			ui.scanning = false
+			log(("scan · %d packs · %d zones streamed"):format(#entries, n), "cyan")
+			refreshPackList()
+			if refreshDash then refreshDash() end
+		end)
+	end)
+	local packList, packCanvas = scrollList(ui.packsView, "PackList")
+	ui.packList = packList
+	ui.updatePackCanvas = packCanvas
+	ui.packsEmpty = emptyLabel(ui.packsView, "Press SCAN to stream every zone and rank packs by luck.")
+
+	-- MOVE view --------------------------------------------------------------------
+	makeView("moveView", "MoveView")
+	new("TextLabel", {
+		Parent = ui.moveView, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 7), Size = UDim2.fromOffset(300, 14),
+		Font = Enum.Font.Code, TextSize = 10, Text = "MOVE · verified hops · snap-back guard",
+		TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.muted,
+	})
+	local testBtn = new("TextButton", {
+		Parent = ui.moveView,
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0, HEAD_H / 2),
+		Size = UDim2.fromOffset(70, 24),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.raised,
+		Font = Enum.Font.GothamSemibold, TextSize = 9, Text = "TEST",
+		TextColor3 = COLOR.cyan,
+	})
+	corner(testBtn, 7)
+	stroke(testBtn, COLOR.line, 1)
+	testBtn.Activated:Connect(function() runSnapTest() end)
+
+	local moveList, moveCanvas = scrollList(ui.moveView, "MoveList")
+	ui.moveList = moveList
+	ui.updateMoveCanvas = moveCanvas
+	ui.moveRows = {
+		mode = addStatRow(moveList, 1, "MODE"),
+		pace = addStatRow(moveList, 2, "PACE"),
+		rate = addStatRow(moveList, 3, "RATE"),
+		hops = addStatRow(moveList, 4, "HOPS"),
+		snaps = addStatRow(moveList, 5, "SNAPS"),
+		step = addStatRow(moveList, 6, "SAFE STEP"),
+		test = addStatRow(moveList, 7, "TEST"),
+	}
+	local adaptDef = {
+		key = "adaptive", title = "Adaptive pace",
+		sub = "A snap-back lowers the pace · clean hops raise it again",
+		get = function() return move.adaptive end,
+		set = function(v)
+			move.adaptive = v
+			log(v and "adaptive pace ON" or "adaptive pace OFF", v and "green" or "muted")
+		end,
+	}
+	addToggleRow(moveList, 8, adaptDef)
+	ui.moveRows.adaptiveSw = adaptDef.sw
+
+	-- REMOTES view -----------------------------------------------------------------
+	makeView("remotesView", "RemotesView")
+	local remSearch = new("TextBox", {
+		Parent = ui.remotesView,
+		Position = UDim2.fromOffset(10, 2), Size = UDim2.fromOffset(268, 24),
+		BackgroundTransparency = 0, BorderSizePixel = 0,
+		BackgroundColor3 = COLOR.surface,
+		Font = Enum.Font.Code, TextSize = 11, PlaceholderText = "search remotes",
+		PlaceholderColor3 = COLOR.dim, ClearTextOnFocus = false,
+		Text = "", TextColor3 = COLOR.text, TextXAlignment = Enum.TextXAlignment.Left,
+	})
+	corner(remSearch, 7)
+	stroke(remSearch, COLOR.line, 1)
+	ui.remSearch = remSearch
+	ui.remCount = new("TextLabel", {
+		Parent = ui.remotesView, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(282, 6), Size = UDim2.fromOffset(56, 16),
+		Font = Enum.Font.Code, TextSize = 9, Text = "0/0",
+		TextXAlignment = Enum.TextXAlignment.Right, TextColor3 = COLOR.muted,
+	})
+	local remRescan = new("TextButton", {
+		Parent = ui.remotesView,
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0, HEAD_H / 2),
+		Size = UDim2.fromOffset(70, 24),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.raised,
+		Font = Enum.Font.GothamSemibold, TextSize = 9, Text = "RESCAN",
+		TextColor3 = COLOR.cyan,
+	})
+	corner(remRescan, 7)
+	stroke(remRescan, COLOR.line, 1)
+	remRescan.Activated:Connect(function()
+		remoteCache.at = 0
+		refreshRemotes()
+	end)
+	local remList, remCanvas = scrollList(ui.remotesView, "RemList")
+	ui.remList = remList
+	ui.updateRemCanvas = remCanvas
+	ui.remEmpty = emptyLabel(ui.remotesView, "No remotes found under ReplicatedStorage.Remotes.")
+	remSearch:GetPropertyChangedSignal("Text"):Connect(function()
+		ui.remSearchText = tostring(remSearch.Text or "")
+		if ui.tab == "remotes" then refreshRemotes() end
+	end)
+
+	-- UI view ----------------------------------------------------------------------
+	makeView("uiView", "UiView")
+	local uiSearch = new("TextBox", {
+		Parent = ui.uiView,
+		Position = UDim2.fromOffset(10, 2), Size = UDim2.fromOffset(268, 24),
+		BackgroundTransparency = 0, BorderSizePixel = 0,
+		BackgroundColor3 = COLOR.surface,
+		Font = Enum.Font.Code, TextSize = 11, PlaceholderText = "search buttons",
+		PlaceholderColor3 = COLOR.dim, ClearTextOnFocus = false,
+		Text = "", TextColor3 = COLOR.text, TextXAlignment = Enum.TextXAlignment.Left,
+	})
+	corner(uiSearch, 7)
+	stroke(uiSearch, COLOR.line, 1)
+	ui.uiSearch = uiSearch
+	ui.uiCount = new("TextLabel", {
+		Parent = ui.uiView, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(282, 6), Size = UDim2.fromOffset(56, 16),
+		Font = Enum.Font.Code, TextSize = 9, Text = "0/0",
+		TextXAlignment = Enum.TextXAlignment.Right, TextColor3 = COLOR.muted,
+	})
+	local uiRescan = new("TextButton", {
+		Parent = ui.uiView,
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0, HEAD_H / 2),
+		Size = UDim2.fromOffset(70, 24),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.raised,
+		Font = Enum.Font.GothamSemibold, TextSize = 9, Text = "RESCAN",
+		TextColor3 = COLOR.cyan,
+	})
+	corner(uiRescan, 7)
+	stroke(uiRescan, COLOR.line, 1)
+	uiRescan.Activated:Connect(function() refreshUiList() end)
+	local uiList, uiCanvas = scrollList(ui.uiView, "UiList")
+	ui.uiList = uiList
+	ui.updateUiCanvas = uiCanvas
+	ui.uiEmpty = emptyLabel(ui.uiView, "Tap a button to press it · hold to copy its path.")
+	uiSearch:GetPropertyChangedSignal("Text"):Connect(function()
+		ui.uiSearchText = tostring(uiSearch.Text or "")
+		if ui.tab == "ui" then refreshUiList() end
+	end)
+
+	-- DASH view --------------------------------------------------------------------
+	makeView("dashView", "DashView")
+	ui.dashHead = new("TextLabel", {
+		Parent = ui.dashView, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 7), Size = UDim2.fromOffset(280, 14),
+		Font = Enum.Font.Code, TextSize = 10, Text = "DASHBOARD · live",
+		TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.muted,
+	})
+	local copyBtn = new("TextButton", {
+		Parent = ui.dashView,
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0, HEAD_H / 2),
+		Size = UDim2.fromOffset(70, 24),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.cyan,
+		Font = Enum.Font.GothamBold, TextSize = 9, Text = "COPY",
+		TextColor3 = COLOR.bg,
+	})
+	corner(copyBtn, 7)
+	copyBtn.Activated:Connect(function() copyDashReport() end)
+	local dashList, dashCanvas = scrollList(ui.dashView, "DashList")
+	ui.dashList = dashList
+	ui.updateDashCanvas = dashCanvas
+	ui.dashRows = {}
+	local dashLabels = {
+		{ "state", "STATE" }, { "task", "TASK" }, { "target", "TARGET" },
+		{ "packs", "PACKS" }, { "base", "BASE" }, { "carry", "CARRY" },
+		{ "move", "MOVE" }, { "snaps", "SNAPS" }, { "test", "SNAP TEST" },
+		{ "net", "NETWORK" }, { "claims", "CLAIMS" }, { "error", "LAST ERROR" },
+	}
+	for i, d in ipairs(dashLabels) do
+		ui.dashRows[d[1]] = addStatRow(dashList, i, d[2])
+	end
+	local issueCard = new("Frame", {
+		Parent = dashList, Name = "Card", LayoutOrder = 20,
+		Size = UDim2.fromOffset(CARD_W, 86),
+		BackgroundTransparency = 0, BorderSizePixel = 0,
+		BackgroundColor3 = COLOR.surface,
+	})
+	corner(issueCard, 8)
+	stroke(issueCard, COLOR.line, 1)
+	new("TextLabel", {
+		Parent = issueCard, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 6), Size = UDim2.fromOffset(200, 13),
+		Font = Enum.Font.Code, TextSize = 9, Text = "ISSUES · what is wrong",
+		TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.dim,
+	})
+	ui.dashIssues = new("TextLabel", {
+		Parent = issueCard, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 22), Size = UDim2.fromOffset(CARD_W - 24, 58),
+		Font = Enum.Font.Code, TextSize = 9, TextWrapped = true,
+		Text = "", TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top, TextColor3 = COLOR.muted,
+		ClipsDescendants = true,
+	})
+	local copyCard = new("TextButton", {
+		Parent = dashList, Name = "Card", LayoutOrder = 21,
+		Size = UDim2.fromOffset(CARD_W, 34),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.raised, Text = "",
+	})
+	corner(copyCard, 8)
+	stroke(copyCard, COLOR.violet, 1)
+	new("TextLabel", {
+		Parent = copyCard, BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(300, 16),
+		Font = Enum.Font.GothamBold, TextSize = 10,
+		Text = "COPY DASHBOARD REPORT", TextColor3 = COLOR.violet,
+		TextXAlignment = Enum.TextXAlignment.Center,
+	})
+	copyCard.Activated:Connect(function() copyDashReport() end)
+
+	-- log bar ----------------------------------------------------------------------
+	local logBar = new("Frame", {
+		Parent = root, Name = "Log",
+		Position = UDim2.fromOffset(10, LOG_Y),
+		Size = UDim2.fromOffset(BASE_W - 20, LOG_H),
+		BackgroundTransparency = 0, BorderSizePixel = 0,
+		BackgroundColor3 = COLOR.panel, ClipsDescendants = true,
+	})
+	corner(logBar, 8)
+	stroke(logBar, COLOR.line, 1)
+	ui.logDot = new("Frame", {
+		Parent = logBar, Position = UDim2.fromOffset(10, 9),
+		Size = UDim2.fromOffset(6, 6),
+		BackgroundTransparency = 0, BorderSizePixel = 0, BackgroundColor3 = COLOR.dim,
+	})
+	corner(ui.logDot, 3)
+	ui.logLabel = new("TextLabel", {
+		Parent = logBar, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(22, 4), Size = UDim2.fromOffset(BASE_W - 52, 16),
+		Font = Enum.Font.Code, TextSize = 10, Text = "PACK HUB",
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd, TextColor3 = COLOR.muted,
+	})
+end
+
+
+-- ============================================================
+-- 10. FIRE SHEET — arguments, fire / invoke, saved args
+-- ============================================================
+local fireMemory = {}
+
+local function saveArgs()
+	if type(writefile) ~= "function" then return end
+	local ok, encoded = pcall(function()
+		return service("HttpService"):JSONEncode(fireMemory)
+	end)
+	if ok and type(encoded) == "string" then pcall(writefile, ARGS_FILE, encoded) end
+end
+
+local function loadArgs()
+	if type(readfile) ~= "function" then return end
+	local okR, raw = pcall(readfile, ARGS_FILE)
+	if not okR or type(raw) ~= "string" or raw == "" then return end
+	local ok, decoded = pcall(function()
+		return service("HttpService"):JSONDecode(raw)
+	end)
+	if ok and type(decoded) == "table" then
+		for k, v in pairs(decoded) do
+			if type(k) == "string" and type(v) == "string" then fireMemory[k] = v end
+		end
+	end
+end
+
+parseArgs = function(text)
+	local raw = tostring(text or "")
+	if raw:match("^%s*$") then return {} end
+	local chunk, err = loadstring("return {" .. raw .. "}", "PackArgs")
+	if not chunk then error("arguments: " .. tostring(err)) end
+	local ok, args = pcall(chunk)
+	if not ok then error("arguments: " .. tostring(args)) end
+	if type(args) ~= "table" then error("arguments must be Lua values, comma separated") end
+	return args
+end
+
+describeValue = function(v)
+	local t = type(v)
+	if t == "string" then
+		local s = v
+		if #s > 300 then s = s:sub(1, 300) .. "…" end
+		return string.format("%q", s)
+	end
+	if t == "table" then
+		local ok, count = pcall(function() return #v end)
+		if ok and type(count) == "number" then return "table(" .. tostring(count) .. ")" end
+		return "table"
+	end
+	local ok, text = pcall(tostring, v)
+	if ok then return tostring(text) end
+	return t
+end
+
+local function callInstance(inst, args)
+	if not inst then return "fired" end
+	local up = table.unpack or unpack
+	local n = #args
+	local okF, isFn = pcall(function() return inst:IsA("RemoteFunction") end)
+	if okF and isFn then
+		return inst:InvokeServer(up(args, 1, n))
+	end
+	inst:FireServer(up(args, 1, n))
+	return "fired"
+end
+
+local function fireRemoteRec(r, times)
+	if not r or not r.inst then error("remote not in memory") end
+	times = tonumber(times) or 1
+	if times < 1 then times = 1 end
+	local text = ui.argsBox and tostring(ui.argsBox.Text or "") or ""
+	fireMemory[r.path] = text
+	saveArgs()
+	local okP, args = pcall(parseArgs, text)
+	if not okP then error(args) end
+	local okF, isFn = pcall(function() return r.inst:IsA("RemoteFunction") end)
+	isFn = okF and isFn == true
+	if isFn then times = 1 end
+	if ui.resultLabel then
+		ui.resultLabel.Text = isFn and "invoking…" or ("firing ×" .. tostring(times) .. "…")
+		ui.resultLabel.TextColor3 = COLOR.muted
+	end
+	log(("%s · %s · ×%d · args %s"):format(
+		isFn and "invoke" or "fire", tostring(r.name), times,
+		text ~= "" and ("(" .. clip(text, 40) .. ")") or "(none)"), "cyan")
+	task.spawn(function()
+		local lastOk, lastMsg = true, ""
+		for i = 1, times do
+			local packed = { pcall(callInstance, r.inst, args) }
+			if packed[1] ~= true then
+				lastOk = false
+				lastMsg = tostring(packed[2] or "error")
+				break
+			end
+			if isFn then
+				if #packed <= 1 or packed[2] == nil then
+					lastMsg = "returned nothing"
+				else
+					local parts = {}
+					for k = 2, #packed do parts[#parts + 1] = describeValue(packed[k]) end
+					lastMsg = "returned: " .. table.concat(parts, ", ")
+				end
+			else
+				lastMsg = "fired"
+			end
+			if i < times then task.wait() end
+		end
+		if ui.resultLabel then
+			if lastOk then
+				if isFn then
+					ui.resultLabel.Text = tostring(lastMsg)
+					ui.resultLabel.TextColor3 = COLOR.green
+				elseif times > 1 then
+					ui.resultLabel.Text = ("fired ×%d · %s"):format(times, os.date("%H:%M:%S"))
+					ui.resultLabel.TextColor3 = COLOR.green
+				else
+					ui.resultLabel.Text = "fired · " .. os.date("%H:%M:%S")
+					ui.resultLabel.TextColor3 = COLOR.green
+				end
+			else
+				ui.resultLabel.Text = tostring(lastMsg)
+				ui.resultLabel.TextColor3 = COLOR.red
+				log(("error · %s · %s"):format(tostring(r.name), clip(lastMsg, 80)), "red")
+			end
+		end
+	end)
+end
+
+doFire = function(r, times)
+	if not r or not r.inst then
+		if ui.resultLabel then
+			ui.resultLabel.Text = "remote not in memory — press RESCAN"
+			ui.resultLabel.TextColor3 = COLOR.amber
+		end
+		return
+	end
+	local okP, err = pcall(fireRemoteRec, r, times or 1)
+	if not okP and ui.resultLabel then
+		ui.resultLabel.Text = tostring(err)
+		ui.resultLabel.TextColor3 = COLOR.red
+	end
+end
+
+openSheet = function(r)
+	if not ui.sheet or not r then return end
+	ui.sheetRemote = r
+	if ui.sheetTag then ui.sheetTag.Text = REMOTE_TAG[r.class] or "REMOTE" end
+	if ui.sheetName then ui.sheetName.Text = tostring(r.name) end
+	if ui.sheetPath then ui.sheetPath.Text = tostring(r.path) end
+	if ui.argsBox then ui.argsBox.Text = fireMemory[r.path] or "" end
+	local isFn = r.class == "RemoteFunction"
+	if ui.actionBtn then ui.actionBtn.Text = isFn and "INVOKE" or "FIRE" end
+	if ui.burstBtn then ui.burstBtn.Visible = not isFn end
+	if ui.resultLabel then
+		ui.resultLabel.Text = isFn and "InvokeServer · returns the server reply" or "FireServer · sends the arguments to the server"
+		ui.resultLabel.TextColor3 = COLOR.muted
+	end
+	ui.sheet.Visible = true
+end
+
+closeSheet = function()
+	if ui.sheetRemote and ui.argsBox then
+		fireMemory[ui.sheetRemote.path] = tostring(ui.argsBox.Text or "")
+		saveArgs()
+	end
+	if ui.sheet then ui.sheet.Visible = false end
+	ui.sheetRemote = nil
+end
+
+-- ============================================================
+-- 11. REMOTES + UI LISTS
+-- ============================================================
+local function remoteBadges(r)
+	local parts = {}
+	if r.core then parts[#parts + 1] = "CORE" end
+	if r.unreliable then parts[#parts + 1] = "SPAM" end
+	if r.fireOnly then parts[#parts + 1] = "NO LISTENER" end
+	return table.concat(parts, " · ")
+end
+
+local function addRemoteCard(r, order)
+	local card = new("TextButton", {
+		Parent = ui.remList, Name = "Card", LayoutOrder = order,
+		Size = UDim2.fromOffset(CARD_W, 46),
+		BackgroundTransparency = 0, BorderSizePixel = 0,
+		BackgroundColor3 = COLOR.surface, AutoButtonColor = false, Text = "",
+	})
+	corner(card, 8)
+	stroke(card, r.core and COLOR.violet or (r.unreliable and COLOR.accent or COLOR.line), 1)
+	local tagColor = COLOR.muted
+	if r.class == "RemoteFunction" then tagColor = COLOR.amber
+	elseif r.class == "RemoteEvent" then tagColor = COLOR.cyan
+	elseif r.class == "UnreliableRemoteEvent" then tagColor = COLOR.violet end
+	local tag = new("TextLabel", {
+		Parent = card, Position = UDim2.fromOffset(8, 7), Size = UDim2.fromOffset(46, 15),
+		BackgroundTransparency = 0, BorderSizePixel = 0, BackgroundColor3 = COLOR.raised,
+		Font = Enum.Font.Code, TextSize = 9, Text = REMOTE_TAG[r.class] or "REM",
+		TextColor3 = tagColor,
+	})
+	corner(tag, 4)
+	local badge = new("TextLabel", {
+		Parent = card, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 7),
+		Size = UDim2.fromOffset(180, 15), BackgroundTransparency = 1,
+		Font = Enum.Font.Code, TextSize = 9, Text = remoteBadges(r),
+		TextXAlignment = Enum.TextXAlignment.Right, TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = r.core and COLOR.violet or (r.fireOnly and COLOR.amber or COLOR.muted),
+	})
+	new("TextLabel", {
+		Parent = card, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(60, 6), Size = UDim2.fromOffset(CARD_W - 60 - 190, 17),
+		Font = Enum.Font.GothamSemibold, TextSize = 12, Text = tostring(r.name),
+		TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = COLOR.text,
+	})
+	new("TextLabel", {
+		Parent = card, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(8, 26), Size = UDim2.fromOffset(CARD_W - 16, 13),
+		Font = Enum.Font.Code, TextSize = 9, Text = "Remotes." .. tostring(r.short),
+		TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = COLOR.muted,
+	})
+	local pressStart = nil
+	card.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			pressStart = os.clock()
+		end
+	end)
+	card.Activated:Connect(function()
+		local held = pressStart and (os.clock() - pressStart) or 0
+		pressStart = nil
+		if held >= 0.45 then
+			if copyText(r.path) then
+				badge.Text = "COPIED"
+				badge.TextColor3 = COLOR.green
+				task.delay(1.1, function()
+					if badge.Parent ~= nil then
+						badge.Text = remoteBadges(r)
+						badge.TextColor3 = r.core and COLOR.violet or (r.fireOnly and COLOR.amber or COLOR.muted)
+					end
+				end)
+				log("copied · " .. tostring(r.path), "green")
+			else
+				log("clipboard failed", "red")
+			end
+		else
+			openSheet(r)
+		end
+	end)
+	card.MouseEnter:Connect(function() card.BackgroundColor3 = COLOR.raised end)
+	card.MouseLeave:Connect(function() card.BackgroundColor3 = COLOR.surface end)
+	return card
+end
+
+refreshRemotes = function()
+	if not ui.remList then return end
+	local list = allRemotes()
+	local needle = tostring(ui.remSearchText or ""):lower()
+	local filtered = {}
+	for _, r in ipairs(list) do
+		if needle == "" or tostring(r.short):lower():find(needle, 1, true) then
+			filtered[#filtered + 1] = r
+		end
+	end
+	for _, child in ipairs(ui.remList:GetChildren()) do
+		if child.Name == "Card" then child:Destroy() end
+	end
+	local shown = 0
+	for index, r in ipairs(filtered) do
+		if index > 60 then break end
+		shown = shown + 1
+		addRemoteCard(r, index)
+	end
+	if ui.remCount then ui.remCount.Text = ("%d/%d"):format(shown, #list) end
+	if ui.remEmpty then
+		ui.remEmpty.Visible = shown == 0
+		ui.remEmpty.Text = #list == 0 and "No remotes under ReplicatedStorage.Remotes." or "No remote matches the search."
+	end
+	if ui.updateRemCanvas then task.defer(ui.updateRemCanvas) end
+end
+
+local function addUiCard(rec, order)
+	local card = new("TextButton", {
+		Parent = ui.uiList, Name = "Card", LayoutOrder = order,
+		Size = UDim2.fromOffset(CARD_W, 46),
+		BackgroundTransparency = 0, BorderSizePixel = 0,
+		BackgroundColor3 = COLOR.surface, AutoButtonColor = false, Text = "",
+	})
+	corner(card, 8)
+	stroke(card, COLOR.line, 1)
+	local tag = new("TextLabel", {
+		Parent = card, Position = UDim2.fromOffset(8, 7), Size = UDim2.fromOffset(76, 15),
+		BackgroundTransparency = 0, BorderSizePixel = 0, BackgroundColor3 = COLOR.raised,
+		Font = Enum.Font.Code, TextSize = 9, Text = clip(rec.screen, 11),
+		TextTruncate = Enum.TextTruncate.AtEnd, TextColor3 = COLOR.muted,
+	})
+	corner(tag, 4)
+	local title = tostring(rec.name)
+	if rec.text ~= nil and rec.text ~= "" then title = title .. " · " .. clip(rec.text, 28) end
+	new("TextLabel", {
+		Parent = card, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(90, 6), Size = UDim2.fromOffset(CARD_W - 100, 17),
+		Font = Enum.Font.GothamSemibold, TextSize = 12, Text = title,
+		TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = COLOR.text,
+	})
+	new("TextLabel", {
+		Parent = card, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(8, 26), Size = UDim2.fromOffset(CARD_W - 16, 13),
+		Font = Enum.Font.Code, TextSize = 9, Text = tostring(rec.path),
+		TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = COLOR.muted,
+	})
+	local pressStart = nil
+	card.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			pressStart = os.clock()
+		end
+	end)
+	card.Activated:Connect(function()
+		local held = pressStart and (os.clock() - pressStart) or 0
+		pressStart = nil
+		if held >= 0.45 then
+			if copyText(rec.path) then log("copied · " .. tostring(rec.path), "green") else log("clipboard failed", "red") end
+		else
+			local ok, res, why = pcall(pressButton, rec.inst)
+			if ok and res then
+				log("pressed · " .. tostring(rec.name), "green")
+			else
+				log("press failed · " .. tostring(rec.name) .. " · " .. clip(why or res, 40), "red")
+			end
+		end
+	end)
+	card.MouseEnter:Connect(function() card.BackgroundColor3 = COLOR.raised end)
+	card.MouseLeave:Connect(function() card.BackgroundColor3 = COLOR.surface end)
+	return card
+end
+
+refreshUiList = function()
+	if not ui.uiList then return end
+	local list = collectButtons()
+	local needle = tostring(ui.uiSearchText or ""):lower()
+	local filtered = {}
+	for _, rec in ipairs(list) do
+		if needle == "" then
+			filtered[#filtered + 1] = rec
+		else
+			local hay = (tostring(rec.name) .. " " .. tostring(rec.text) .. " " .. tostring(rec.path) .. " " .. tostring(rec.screen)):lower()
+			if hay:find(needle, 1, true) then filtered[#filtered + 1] = rec end
+		end
+	end
+	for _, child in ipairs(ui.uiList:GetChildren()) do
+		if child.Name == "Card" then child:Destroy() end
+	end
+	local shown = 0
+	for index, rec in ipairs(filtered) do
+		if index > 70 then break end
+		shown = shown + 1
+		addUiCard(rec, index)
+	end
+	if ui.uiCount then ui.uiCount.Text = ("%d/%d"):format(shown, #list) end
+	if ui.uiEmpty then
+		ui.uiEmpty.Visible = shown == 0
+		ui.uiEmpty.Text = #list == 0 and "No buttons in PlayerGui." or "No button matches the search."
+	end
+	if ui.updateUiCanvas then task.defer(ui.updateUiCanvas) end
+end
+
+-- ============================================================
+-- 12. DASHBOARD — live, diagnoses, copyable report
+-- ============================================================
+local function pingMs()
+	local ping = nil
+	pcall(function() ping = LP:GetNetworkPing() end)
+	if ping ~= nil then return math.floor((tonumber(ping) or 0) * 1000 + 0.5) end
+	return nil
+end
+
+local function diagnose()
+	local out = {}
+	local now = os.clock()
+	local char, hrp, hum = getChar()
+	if not (hum and hrp) then
+		out[#out + 1] = "no character — wait for your avatar to spawn"
+	end
+	if state.lastError and state.lastError ~= "" and now - (state.lastErrorAt or 0) < 20 then
+		out[#out + 1] = "last error: " .. clip(state.lastError, 72)
+	end
+	if move.snaps > 0 and now - (state.lastSnapAt or 0) < 12 then
+		out[#out + 1] = ("snap-backs %d — pace lowered to %.2f; keep adaptive on and the safe step from TEST"):format(move.snaps, move.pace)
+	end
+	if move.pace <= move.minPace + 0.001 and move.snaps > 0 then
+		out[#out + 1] = "pace at minimum — movement is slow; run TEST to re-measure the safe step"
+	end
+	local packs = #(state.packs or {})
+	if packs == 0 then
+		if state.scannedAt == 0 then
+			out[#out + 1] = "no scan yet — press SCAN in PACKS or STEAL BEST NOW"
+		else
+			out[#out + 1] = "no packs in the scan — streaming may hide them; press SCAN again"
+		end
+	end
+	local placeOwned = findRemote("Packs.PlaceOwned")
+	if not placeOwned then
+		out[#out + 1] = "Packs.PlaceOwned remote not found — placing falls back to place prompts"
+	end
+	local base = ownBase()
+	if base and base.plot == nil then
+		out[#out + 1] = "own plot not proven by owner evidence — using the spawn point as base"
+	end
+	if move.blocked >= 6 then
+		out[#out + 1] = "blocked hops counted — the walk fallback is in use"
+	end
+	local ping = pingMs()
+	if ping and ping > 150 then
+		out[#out + 1] = ("ping %d ms — high ping can cause snap-backs"):format(ping)
+	end
+	if state.busy then
+		out[#out + 1] = "cycle running — " .. tostring(state.task)
+	end
+	if #out == 0 then
+		out[1] = "no problems detected — everything looks healthy"
+	end
+	return out
+end
+
+local function coreRemoteStatus()
+	local found, missing = {}, {}
+	for _, path in ipairs(CORE_REMOTES) do
+		local inst = findRemote(path)
+		if inst then found[#found + 1] = path else missing[#missing + 1] = path end
+	end
+	return found, missing
+end
+
+local function buildReport()
+	local lines = {}
+	lines[#lines + 1] = "===== PACK HUB REPORT ====="
+	local placeId = "?"
+	pcall(function() placeId = tostring(game.PlaceId) end)
+	lines[#lines + 1] = ("place=%s time=%s"):format(placeId, os.date("%Y-%m-%d %H:%M:%S"))
+	lines[#lines + 1] = ("state=%s task=%s busy=%s"):format(tostring(state.phase), tostring(state.task), tostring(state.busy))
+	lines[#lines + 1] = ("target=%s"):format(tostring(state.targetText))
+	lines[#lines + 1] = ("packs=%d zones=%d scanned=%s"):format(#(state.packs or {}), state.zones or 0,
+		state.scannedAt > 0 and ("%.0fs ago"):format(os.clock() - state.scannedAt) or "never")
+	local carrying = isCarrying()
+	lines[#lines + 1] = ("carry=%s base=%s"):format(tostring(carrying), tostring(state.baseText))
+	lines[#lines + 1] = ("move: pace=%.2f step=%d hops=%d snaps=%d blocked=%d status=%s"):format(
+		move.pace, math.floor(move.step), move.hops, move.snaps, move.blocked, tostring(move.lastStatus))
+	lines[#lines + 1] = ("snap test: %s"):format(tostring(state.testText))
+	lines[#lines + 1] = ("counts: steals=%d placed=%d fails=%d claims=%d sells=%d taps=%d rebirths=%d"):format(
+		state.counts.steals, state.counts.placed, state.counts.fails, state.counts.claims,
+		state.counts.sells, state.counts.taps, state.counts.rebirths)
+	lines[#lines + 1] = ("toggles: steal=%s sell=%s claim=%s tap=%s equip=%s rebirth=%s"):format(
+		tostring(state.stealOn), tostring(state.sellOn), tostring(state.claimOn), tostring(state.tapOn),
+		tostring(state.equipOn), tostring(state.rebirthOn))
+	local found, missing = coreRemoteStatus()
+	lines[#lines + 1] = ("core remotes: %d/%d found"):format(#found, #CORE_REMOTES)
+	if #missing > 0 then
+		lines[#lines + 1] = "missing: " .. table.concat(missing, ", ")
+	end
+	lines[#lines + 1] = "--- issues ---"
+	for _, issue in ipairs(diagnose()) do
+		lines[#lines + 1] = "  " .. tostring(issue)
+	end
+	lines[#lines + 1] = "--- log ---"
+	for i = math.max(1, #state.logLines - 14), #state.logLines do
+		lines[#lines + 1] = "  " .. tostring(state.logLines[i])
+	end
+	lines[#lines + 1] = "===== END ====="
+	return table.concat(lines, "\n")
+end
+
+copyReport = function()
+	local text = buildReport()
+	if copyText(text) then
+		log("report copied · " .. fmt(#text) .. " chars", "green")
+	else
+		log("clipboard failed — report printed to console", "red")
+		print(text)
+	end
+end
+
+copyDashReport = function()
+	copyReport()
+	if ui.dashHead then
+		ui.dashHead.Text = "copied · paste it back"
+		task.delay(1.4, function()
+			if ui.dashHead then ui.dashHead.Text = "DASHBOARD · live" end
+		end)
+	end
+end
+
+refreshDash = function()
+	if not ui.dashRows then return end
+	local rows = ui.dashRows
+	rows.state.Text = ("%s · auto steal %s"):format(tostring(state.phase), state.stealOn and "ON" or "off")
+	rows.state.TextColor3 = state.stealOn and COLOR.green or COLOR.text
+	rows.task.Text = tostring(state.task)
+	rows.target.Text = tostring(state.targetText)
+	local best = state.packs and state.packs[1]
+	rows.packs.Text = ("%d packs · best %s"):format(#(state.packs or {}), best and tostring(best.luck) or "-")
+	rows.base.Text = tostring(state.baseText)
+	local carrying = isCarrying()
+	state.carry = carrying
+	rows.carry.Text = carrying and "carrying" or "none"
+	rows.carry.TextColor3 = carrying and COLOR.cyan or COLOR.muted
+	rows.move.Text = ("pace %.2f · step %d · %d st/s"):format(move.pace, math.floor(move.step * move.pace + 0.5), math.floor(move.rate * move.pace + 0.5))
+	rows.snaps.Text = ("%d snaps · %d hops · %d blocked"):format(move.snaps, move.hops, move.blocked)
+	rows.snaps.TextColor3 = move.snaps > 0 and COLOR.amber or COLOR.muted
+	rows.test.Text = tostring(state.testText)
+	local ping = pingMs()
+	local streaming = nil
+	pcall(function() streaming = workspace.StreamingEnabled == true end)
+	rows.net.Text = ("%s · streaming %s"):format(ping and (tostring(ping) .. " ms") or "ping ?", streaming and "on" or "off")
+	rows.claims.Text = ("%d claims · %d sells · %d taps · %d rebirths"):format(
+		state.counts.claims, state.counts.sells, state.counts.taps, state.counts.rebirths)
+	if state.lastError and state.lastError ~= "" then
+		rows.error.Text = clip(state.lastError, 50)
+		rows.error.TextColor3 = COLOR.red
+	else
+		rows.error.Text = "none"
+		rows.error.TextColor3 = COLOR.muted
+	end
+	if ui.dashIssues then
+		local issues = diagnose()
+		local parts = {}
+		for i, issue in ipairs(issues) do
+			if i > 3 then break end
+			parts[#parts + 1] = "• " .. tostring(issue)
+		end
+		ui.dashIssues.Text = table.concat(parts, "\n")
+		ui.dashIssues.TextColor3 = (#issues == 1 and string.find(issues[1], "no problems", 1, true)) and COLOR.green or COLOR.amber
+	end
+end
+
+tabRenderers.steal = function() refreshStealRows() end
+tabRenderers.packs = function() refreshPackList() end
+tabRenderers.move = function() refreshMoveRows() end
+tabRenderers.remotes = function() refreshRemotes() end
+tabRenderers.ui = function() refreshUiList() end
+tabRenderers.dash = function() refreshDash() end
+
+-- ============================================================
+-- 13. BOOT — standalone window or hosted PACK tab
+-- ============================================================
+local function buildSheet(root)
+	local sheet = new("Frame", {
+		Parent = root, Name = "Sheet", Visible = false,
+		Position = UDim2.fromOffset(0, SHEET_Y),
+		Size = UDim2.new(1, 0, 1, SHEET_H_OFF),
+		BackgroundTransparency = 0, BorderSizePixel = 0,
+		BackgroundColor3 = COLOR.bg, ClipsDescendants = true,
+	})
+	ui.sheet = sheet
+	ui.sheetTag = new("TextLabel", {
+		Parent = sheet, Position = UDim2.fromOffset(12, 12), Size = UDim2.fromOffset(52, 16),
+		BackgroundTransparency = 0, BorderSizePixel = 0, BackgroundColor3 = COLOR.raised,
+		Font = Enum.Font.Code, TextSize = 9, Text = "REMOTE", TextColor3 = COLOR.cyan,
+	})
+	corner(ui.sheetTag, 4)
+	ui.sheetName = new("TextLabel", {
+		Parent = sheet, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(72, 6), Size = UDim2.fromOffset(280, 22),
+		Font = Enum.Font.GothamSemibold, TextSize = 14, Text = "",
+		TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = COLOR.text,
+	})
+	local closed = new("TextButton", {
+		Parent = sheet, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 6),
+		Size = UDim2.fromOffset(34, 34), BackgroundTransparency = 1, BorderSizePixel = 0,
+		AutoButtonColor = false, Font = Enum.Font.Gotham, TextSize = 18, Text = "×",
+		TextColor3 = COLOR.muted,
+	})
+	corner(closed, 8)
+	closed.Activated:Connect(function() closeSheet() end)
+	ui.sheetPath = new("TextLabel", {
+		Parent = sheet, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 30), Size = UDim2.fromOffset(380, 14),
+		Font = Enum.Font.Code, TextSize = 9, Text = "",
+		TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = COLOR.muted,
+	})
+	new("TextLabel", {
+		Parent = sheet, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 58), Size = UDim2.fromOffset(396, 14),
+		Font = Enum.Font.Code, TextSize = 9, Text = "ARGS · COMMA SEPARATED LUA VALUES",
+		TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.dim,
+	})
+	ui.argsBox = new("TextBox", {
+		Parent = sheet, Position = UDim2.fromOffset(12, 76), Size = UDim2.fromOffset(396, 104),
+		BackgroundTransparency = 0, BorderSizePixel = 0, BackgroundColor3 = COLOR.surface,
+		Font = Enum.Font.Code, TextSize = 12, PlaceholderText = "1, \"text\", {a = 2}",
+		PlaceholderColor3 = COLOR.dim, ClearTextOnFocus = false, MultiLine = true,
+		TextWrapped = true, Text = "", TextColor3 = COLOR.text,
+		TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+	})
+	corner(ui.argsBox, 8)
+	stroke(ui.argsBox, COLOR.line, 1)
+	ui.actionBtn = new("TextButton", {
+		Parent = sheet, Position = UDim2.fromOffset(12, 192), Size = UDim2.fromOffset(160, 40),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.cyan, Font = Enum.Font.GothamBold, TextSize = 12,
+		Text = "FIRE", TextColor3 = COLOR.bg,
+	})
+	corner(ui.actionBtn, 8)
+	ui.actionBtn.Activated:Connect(function() doFire(ui.sheetRemote, 1) end)
+	ui.burstBtn = new("TextButton", {
+		Parent = sheet, Position = UDim2.fromOffset(182, 192), Size = UDim2.fromOffset(70, 40),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.violet, Font = Enum.Font.GothamBold, TextSize = 12,
+		Text = "×10", TextColor3 = COLOR.bg,
+	})
+	corner(ui.burstBtn, 8)
+	ui.burstBtn.Activated:Connect(function() doFire(ui.sheetRemote, 10) end)
+	local clearBtn = new("TextButton", {
+		Parent = sheet, Position = UDim2.fromOffset(262, 192), Size = UDim2.fromOffset(146, 40),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.raised, Font = Enum.Font.GothamSemibold, TextSize = 10,
+		Text = "CLEAR", TextColor3 = COLOR.muted,
+	})
+	corner(clearBtn, 8)
+	stroke(clearBtn, COLOR.line, 1)
+	clearBtn.Activated:Connect(function()
+		if ui.argsBox then
+			ui.argsBox.Text = ""
+			if ui.sheetRemote then fireMemory[ui.sheetRemote.path] = "" end
+			saveArgs()
+			pcall(function() ui.argsBox:CaptureFocus() end)
+		end
+	end)
+	ui.resultLabel = new("TextLabel", {
+		Parent = sheet, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 244), Size = UDim2.fromOffset(396, 122),
+		Font = Enum.Font.Code, TextSize = 11, Text = "", TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+		TextColor3 = COLOR.muted, ClipsDescendants = true,
+	})
+	new("TextLabel", {
+		Parent = sheet, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 372), Size = UDim2.fromOffset(396, 14),
+		Font = Enum.Font.Code, TextSize = 9,
+		Text = "FIRE = FireServer · ×10 = burst · hold a card to copy its path",
+		TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = COLOR.dim,
+	})
+end
+
+local function startAmbient()
+	task.spawn(function()
+		while ui.gui ~= nil and ui.gui.Parent ~= nil do
+			local now = os.clock()
+			if state.tapOn and now >= state.nextTapAt then
+				state.nextTapAt = now + 0.4
+				local okT, whyT = tapNow()
+				if not okT then
+					state.tapOn = false
+					log("treadmill autotap off · " .. tostring(whyT), "amber")
+					refreshStealRows()
+				end
+			end
+			if state.claimOn and now >= state.nextClaimAt then
+				state.nextClaimAt = now + 30
+				task.spawn(function()
+					local okC, whyC = claimAllNow()
+					log(("claims: %s"):format(tostring(whyC)), okC and "green" or "amber")
+					if refreshDash then refreshDash() end
+				end)
+			end
+			if state.rebirthOn and now >= state.nextRebirthAt then
+				state.nextRebirthAt = now + 60
+				local okR, whyR = rebirthNow()
+				log(("rebirth: %s"):format(tostring(whyR)), okR and "green" or "amber")
+			end
+			if state.stealOn and not state.busy then
+				runStealCycle()
+			end
+			if ui.tab == "dash" and now >= (ui.dashNext or 0) then
+				ui.dashNext = now + 0.5
+				refreshDash()
+			end
+			task.wait(0.1)
+		end
+	end)
+end
+
+local function moveWindow(offsetX, offsetY)
+	if not ui.root then return end
+	local vw, vh = 1280, 720
+	local camera = workspace.CurrentCamera
+	if camera then
+		local ok, size = pcall(function() return camera.ViewportSize end)
+		if ok and size then
+			vw = math.max(size.X, 1)
+			vh = math.max(size.Y, 1)
+		end
+	end
+	local cx = math.clamp(vw / 2 + offsetX, 0, vw)
+	local cy = math.clamp(vh / 2 + offsetY, 0, vh)
+	ui.root.Position = UDim2.new(0.5, cx - vw / 2, 0.5, cy - vh / 2)
+end
+
+local function startInput()
+	UserInputService.InputBegan:Connect(function(input, processed)
+		if processed then return end
+		if input.KeyCode == Enum.KeyCode.RightControl and ui.root then
+			setWindowVisible(not (ui.root.Visible == true))
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if not ui.dragging or not ui.dragOrigin then return end
+		if input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then return end
+		local delta = input.Position - ui.dragStart
+		moveWindow(ui.dragOrigin.X.Offset + delta.X, ui.dragOrigin.Y.Offset + delta.Y)
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			ui.dragging = false
+		end
+	end)
+	local camera = workspace.CurrentCamera
+	if camera then
+		camera:GetPropertyChangedSignal("ViewportSize"):Connect(function() fitWindow() end)
+	end
+end
+
+local api = nil
+
+local function boot()
+	if not game:IsLoaded() then game.Loaded:Wait() end
+	loadArgs()
+	buildUI()
+	buildSheet(ui.root)
+	setTab("steal")
+
+	if EMBED then
+		startAmbient()
+		refreshStealRows()
+		refreshMoveRows()
+		refreshPackList()
+		refreshDash()
+		if type(HOST) == "table" then
+			HOST.stop = function()
+				for _, def in ipairs(stealDefs) do def.set(false) end
+				ui.gui = nil
+			end
+		end
+		if type(HOST.mounted) == "function" then pcall(HOST.mounted, ui.root) end
+		setStatus("READY", "green")
+		log(("PACK tab ready · %d remotes"):format(#allRemotes()), "green")
+		return
+	end
+
+	local previous = GENV[GENV_KEY]
+	if type(previous) == "table" and type(previous.destroy) == "function" then
+		pcall(previous.destroy)
+	end
+	ui.destroy = function()
+		for _, def in ipairs(stealDefs) do def.set(false) end
+		if ui.gui then pcall(function() ui.gui:Destroy() end) end
+		ui.gui = nil
+		if api and GENV[GENV_KEY] == api then GENV[GENV_KEY] = nil end
+	end
+	fitWindow()
+	startInput()
+	setWindowVisible(true)
+	startAmbient()
+	refreshStealRows()
+	refreshMoveRows()
+	refreshPackList()
+	refreshDash()
+
+	api = {
+		show = function() setWindowVisible(true) end,
+		hide = function() setWindowVisible(false) end,
+		toggle = function()
+			if ui.root then setWindowVisible(not (ui.root.Visible == true)) end
+		end,
+		steal = function() runStealCycle() end,
+		scan = function()
+			local entries = scanPacks(true)
+			state.packs = entries
+			state.scannedAt = os.clock()
+			refreshPackList()
+			return #entries
+		end,
+		report = function() return buildReport() end,
+		destroy = function() if ui.destroy then ui.destroy() end end,
+	}
+	GENV[GENV_KEY] = api
+	setStatus("READY", "green")
+	log(("PACK HUB ready · %d remotes · %d packs"):format(#allRemotes(), #(state.packs or {})), "green")
+end
+
+boot()
