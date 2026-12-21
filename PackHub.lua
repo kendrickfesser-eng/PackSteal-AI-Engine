@@ -2597,20 +2597,50 @@ local function scanInventory()
 		local sf = inv:FindFirstChild("ScrollingFrame", true)
 		if sf then grid = sf:FindFirstChild("UIGridFrame", true) or sf end
 	end)
+	if not grid then
+		pcall(function()
+			local best, bestN = nil, 0
+			for _, d in ipairs(inv:GetDescendants()) do
+				local okL, isL = pcall(function() return d:IsA("UIGridLayout") or d:IsA("UIListLayout") end)
+				if okL and isL and d.Parent then
+					local n = 0
+					for _, c in ipairs(d.Parent:GetChildren()) do
+						local okB, isB = pcall(function() return c:IsA("GuiButton") end)
+						if okB and isB then n = n + 1 end
+					end
+					if n > bestN then best, bestN = d.Parent, n end
+				end
+			end
+			if best and bestN > 0 then grid = best end
+		end)
+	end
 	if not grid then grid = inv end
 	local items = {}
 	pcall(function()
-		for _, child in ipairs(grid:GetChildren()) do
-			local okG, isGui = pcall(function() return child:IsA("GuiObject") end)
-			if okG and isGui then
+		local list = {}
+		if grid == inv then
+			for _, d in ipairs(inv:GetDescendants()) do list[#list + 1] = d end
+		else
+			for _, d in ipairs(grid:GetChildren()) do list[#list + 1] = d end
+		end
+		for _, child in ipairs(list) do
+			local okB, isB = pcall(function() return child:IsA("GuiButton") end)
+			if okB and isB then
 				local nm = "?"
 				pcall(function() nm = tostring(child.Name) end)
 				local texts = guiTextsOf(child)
-				local score, rank = itemScoreOf(texts, nm)
-				items[#items + 1] = {
-					btn = child, name = nm, texts = texts, score = score, rank = rank,
-					key = (nm .. "|" .. table.concat(texts, "|")):lower(),
-				}
+				local first = texts[1] and tostring(texts[1]) or ""
+				local hay = (nm .. " " .. first):lower()
+				local skip = hay:find("close", 1, true) or hay:find("search", 1, true)
+					or hay:find("equip", 1, true) or hay:find("unequip", 1, true)
+					or hay:find("sort", 1, true) or hay:find("sell", 1, true)
+				if not skip and (#texts > 0 or nm ~= "?") then
+					local score, rank = itemScoreOf(texts, nm)
+					items[#items + 1] = {
+						btn = child, name = nm, texts = texts, score = score, rank = rank,
+						key = (nm .. "|" .. table.concat(texts, "|")):lower(),
+					}
+				end
 			end
 		end
 	end)
@@ -3117,15 +3147,48 @@ INVX.bestLine = function(it)
 	return clip(table.concat(bits, " · "), 36)
 end
 
+INVX.invHead = function()
+	local scanning = ui.invScanning == true or ui.invOpening == true
+	if ui.invScanPill then
+		if scanning then
+			ui.invScanPill.Text = "SCANNING…"
+			ui.invScanPill.BackgroundColor3 = COLOR.amber
+			ui.invScanPill.TextColor3 = COLOR.bg
+		elseif state.autoScan ~= false then
+			ui.invScanPill.Text = "AUTO SCAN · ON"
+			ui.invScanPill.BackgroundColor3 = COLOR.cyan
+			ui.invScanPill.TextColor3 = COLOR.bg
+		else
+			ui.invScanPill.Text = "AUTO SCAN · OFF"
+			ui.invScanPill.BackgroundColor3 = COLOR.raised
+			ui.invScanPill.TextColor3 = COLOR.muted
+		end
+	end
+	if ui.invDesc then
+		local list = state.invAll or {}
+		if scanning then
+			ui.invDesc.Text = ("auto scanning… %s"):format(clip(tostring(state.invText or ""), 34))
+		elseif #list > 0 then
+			ui.invDesc.Text = ("%s · UNITS → ITEMS → GEARS → AURAS → PACKS"):format(clip(tostring(state.invText or "-"), 14))
+		else
+			ui.invDesc.Text = ("%s · opens the inventory, scans and closes it again"):format(clip(tostring(state.invText or "-"), 20))
+		end
+	end
+end
+
 INVX.scanInventoryAll = function(maxDetail)
 	maxDetail = tonumber(maxDetail) or 8
 	local okOpen, inv, whyOpen = INVX.ensureOpen()
 	if not okOpen or not inv or not inventoryVisible(inv) then
 		state.invText = tostring(whyOpen or "inventory closed")
+		if INVX.invHead then INVX.invHead() end
 		if refreshInv then refreshInv() end
 		if INVX.refreshRank then INVX.refreshRank() end
 		return false, state.invText
 	end
+	local openedByHub = whyOpen == "opened"
+	state.invText = "scanning…"
+	if INVX.invHead then INVX.invHead() end
 	local tabs = INVX.findCategoryTabs()
 	local all = {}
 	local selected = 0
@@ -3177,7 +3240,11 @@ INVX.scanInventoryAll = function(maxDetail)
 	if #tabs == 0 then
 		gather("INV")
 	else
+		local ti = 0
 		for _, t in ipairs(tabs) do
+			ti = ti + 1
+			state.invText = ("scanning %s · %d/%d"):format(tostring(t.word), ti, #tabs)
+			if INVX.invHead then INVX.invHead() end
 			pcall(function() pressButton(t.btn) end)
 			task.wait(0.18)
 			gather(t.word)
@@ -3224,6 +3291,15 @@ INVX.scanInventoryAll = function(maxDetail)
 	else
 		state.invText = ("%d items · %d stats read"):format(#all, selected)
 	end
+	-- release the body: if the hub opened the game inventory itself, close it again
+	if openedByHub and not state.autoEquip then
+		local btn = INVX.findInventoryButton()
+		if btn then
+			pcall(function() pressButton(btn) end)
+			task.wait(0.12)
+		end
+	end
+	if INVX.invHead then INVX.invHead() end
 	if refreshInv then refreshInv() end
 	if INVX.refreshRank then INVX.refreshRank() end
 	return true, state.invText
@@ -3689,6 +3765,7 @@ local stealDefs = {
 		set = function(v)
 			state.autoScan = v
 			if v then ui.invAutoAt = 0; ui.packAutoAt = 0; ui.remAutoAt = 0 end
+			if INVX.invHead then INVX.invHead() end
 			log(v and "auto scan ON · ambient timers live" or "auto scan OFF · manual scan only", v and "green" or "muted")
 		end,
 	},
@@ -4490,6 +4567,14 @@ local function buildUI()
 		TextTruncate = Enum.TextTruncate.AtEnd,
 		TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.muted,
 	})
+	ui.invScanPill = new("TextLabel", {
+		Parent = ui.invView,
+		Position = UDim2.fromOffset(158, 4), Size = UDim2.fromOffset(92, 14),
+		BackgroundTransparency = 0, BorderSizePixel = 0, BackgroundColor3 = COLOR.cyan,
+		Font = Enum.Font.GothamBold, TextSize = 8, Text = "AUTO SCAN · ON",
+		TextXAlignment = Enum.TextXAlignment.Center, TextColor3 = COLOR.bg,
+	})
+	corner(ui.invScanPill, 4)
 	local invScanBtn = new("TextButton", {
 		Parent = ui.invView,
 		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0, HEAD_H / 2),
@@ -4506,9 +4591,12 @@ local function buildUI()
 			return
 		end
 		ui.invScanning = true
+		state.invText = "scanning…"
+		if INVX.invHead then INVX.invHead() end
 		task.spawn(function()
 			local ok, res = INVX.scanInventoryAll(16)
 			ui.invScanning = false
+			if INVX.invHead then INVX.invHead() end
 			log("inv scan · " .. tostring(res), ok and "green" or "amber")
 		end)
 	end)
@@ -4572,9 +4660,12 @@ local function buildUI()
 			return
 		end
 		ui.invScanning = true
+		state.invText = "scanning…"
+		if INVX.invHead then INVX.invHead() end
 		task.spawn(function()
 			local ok, res = INVX.scanInventoryAll(16)
 			ui.invScanning = false
+			if INVX.invHead then INVX.invHead() end
 			log("inv scan · " .. tostring(res), ok and "green" or "amber")
 		end)
 	end)
@@ -5374,16 +5465,7 @@ end
 refreshInv = function()
 	if not ui.invGrid or not ui.invEmpty then return end
 	local list = state.invAll or {}
-	local best = list[1]
-	if ui.invDesc then
-		if best then
-			ui.invDesc.Text = ("%s · best %s"):format(
-				clip(tostring(state.invText or "-"), 20),
-				clip(tostring(best.name), 16))
-		else
-			ui.invDesc.Text = ("%s · units → items → gears → auras → packs"):format(clip(tostring(state.invText or "-"), 16))
-		end
-	end
+	if INVX.invHead then INVX.invHead() end
 	for _, child in ipairs(ui.invGrid:GetChildren()) do
 		if child.Name == "InvCard" then child:Destroy() end
 	end
@@ -5665,7 +5747,7 @@ local function startAmbient()
 			end
 			if state.autoScan ~= false then
 				if now >= (ui.invAutoAt or 0) then
-					ui.invAutoAt = now + 4
+					ui.invAutoAt = now + 1
 					if not ui.invScanning and not ui.invOpening then
 						local inv = findInventoryRoot()
 						local onInv = ui.tab == "inv" or ui.tab == "rank"
@@ -5681,12 +5763,17 @@ local function startAmbient()
 								end
 							end)
 						end
-						local wantOpen = (onInv and shown) or state.autoEquip
-						if (inv and inventoryVisible(inv)) or wantOpen then
+						local isOpen = inv ~= nil and inventoryVisible(inv)
+						local stale = (state.invAllAt or 0) == 0 or (now - (state.invAllAt or 0)) > 10
+						local wantOpen = ((onInv and shown) or state.autoEquip) and stale
+						if isOpen or wantOpen then
 							ui.invScanning = true
+							if INVX.invHead then INVX.invHead() end
 							task.spawn(function()
-								INVX.scanInventoryAll(onInv and 8 or 4)
+								if not isOpen then state.invText = "opening inventory…" end
+								INVX.scanInventoryAll(onInv and 10 or 4)
 								ui.invScanning = false
+								if INVX.invHead then INVX.invHead() end
 							end)
 						end
 					end
