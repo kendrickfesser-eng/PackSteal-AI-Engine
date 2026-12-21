@@ -943,6 +943,7 @@ local state = {
 	invAllAt = 0,
 	invText = "not scanned yet",
 	autoTrain = true,
+	trainCooldownUntil = 0,
 	trainText = "-",
 	speedText = "-",
 	buyOn = false,
@@ -1636,6 +1637,7 @@ local PACKX = {}
 PACKX.parseNum = function(raw)
 	local s = tostring(raw or ""):lower()
 	s = s:gsub("%s+", "")
+	s = s:gsub("%([^%)]*%)", "") -- "(x78)" / "(+18)" suffixes are not part of the number
 	while true do
 		local fixed = s:gsub("(%d),(%d%d%d)", "%1%2")
 		if fixed == s then break end
@@ -1857,6 +1859,7 @@ PACKX.train = function(need)
 	local prompt = PACKX.trainPromptNear(tm)
 	local t0 = os.clock()
 	local nextTap, nextHold, nextBoost = 0, 0, os.clock() + 6
+	local onPad = false
 	while os.clock() - t0 < 45 do
 		if ui.halt or state.stealAbort then return false, "halted" end
 		local speed = PACKX.speedNow()
@@ -1864,7 +1867,14 @@ PACKX.train = function(need)
 			return true, ("speed %s ≥ %s"):format(fmt(speed), fmt(need))
 		end
 		local r = getHRP()
-		if r and flatDist(r.Position, tm.Position) > 9 then
+		local dist = (r and tm.Parent) and flatDist(r.Position, tm.Position) or 0
+		if dist < 10 then
+			onPad = true
+		elseif onPad and dist > 16 then
+			-- the player walked off the treadmill themselves: stop training, do not pull them back
+			return false, "left the treadmill"
+		end
+		if r and not onPad and dist > 9 then
 			local h = getHum()
 			if h then pcall(function() h:MoveTo(tm.Position) end) end
 		end
@@ -1997,11 +2007,12 @@ local function stealEntry(entry)
 		local mine, mineSrc = PACKX.speedNow()
 		state.speedText = ("%s speed (%s) · need %s (%s)"):format(
 			fmt(mine), tostring(mineSrc), need > 0 and fmt(need) or "-", tostring(needSrc or "-"))
-		if need > 0 and mine < need then
+		if need > 0 and mine > 0 and mine < need and os.clock() >= (state.trainCooldownUntil or 0) then
 			state.task = "train for speed"
 			state.trainText = ("speed %s < %s (%s) → treadmill"):format(fmt(mine), fmt(need), tostring(needSrc))
 			log("slow for " .. tostring(entry.name) .. " · " .. state.trainText, "amber")
 			local okTr, whyTr = PACKX.train(need)
+			state.trainCooldownUntil = os.clock() + 25
 			state.trainText = "treadmill · " .. tostring(whyTr)
 			log("treadmill · " .. tostring(whyTr), okTr and "green" or "amber")
 			if ui.halt or state.stealAbort then

@@ -42,6 +42,7 @@ function Util.parseNumber(raw: any): number?
 	end
 	if type(raw) ~= "string" then return nil end
 	local s = string.lower(raw)
+	s = string.gsub(s, "%([^%)]*%)", "") -- "(x78)" / "(+18)" are not part of the number
 	s = string.gsub(s, "%s+", "")
 	s = string.gsub(s, "[^%w%.,%-]", "")
 	-- 1,234,567 -> 1234567 (thousands), then 2,9 -> 2.9 (comma decimal)
@@ -58,12 +59,13 @@ function Util.parseNumber(raw: any): number?
 	local sfx = suffix or ""
 	if sfx ~= "" then
 		for _, pair in ipairs(Util.SUFFIXES) do
-			if string.lower(pair[1]) == sfx then
+			local tag = string.lower(pair[1])
+			if string.sub(sfx, 1, #tag) == tag then
 				return v * (pair[2] :: number)
 			end
 		end
 		if sfx == "c" then return v end
-		return nil
+		return v
 	end
 	return v
 end
