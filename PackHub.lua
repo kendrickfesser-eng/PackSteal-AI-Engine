@@ -1160,25 +1160,6 @@ local function walkTo(target, opts)
 	return false, "timeout"
 end
 
-local function computeWaypoints(from, to)
-	local PS = nil
-	pcall(function() PS = service("PathfindingService") end)
-	if not PS then return nil, nil end
-	local waypoints, path = nil, nil
-	pcall(function()
-		path = PS:CreatePath({
-			AgentRadius = 2, AgentHeight = 5, AgentCanJump = true,
-			AgentMaxSlope = 50, WaypointSpacing = 5,
-		})
-		path:ComputeAsync(from, to)
-		if path.Status == Enum.PathStatus.Success then
-			waypoints = path:GetWaypoints()
-		end
-	end)
-	if waypoints and #waypoints > 1 then return waypoints, path end
-	return nil, path
-end
-
 local function travelTo(target, opts)
 	opts = opts or {}
 	local arrive = opts.arrive or 7
@@ -1194,6 +1175,24 @@ local function travelTo(target, opts)
 	local waypoints = nil
 	local wpIndex = 2
 	local rayParams = nil
+	local function computeWaypoints(from, to)
+		local PS = nil
+		pcall(function() PS = service("PathfindingService") end)
+		if not PS then return nil end
+		local wps = nil
+		pcall(function()
+			local path = PS:CreatePath({
+				AgentRadius = 2, AgentHeight = 5, AgentCanJump = true,
+				AgentMaxSlope = 50, WaypointSpacing = 5,
+			})
+			path:ComputeAsync(from, to)
+			if path.Status == Enum.PathStatus.Success then
+				wps = path:GetWaypoints()
+			end
+		end)
+		if wps and #wps > 1 then return wps end
+		return nil
+	end
 	pcall(function()
 		rayParams = RaycastParams.new()
 		rayParams.FilterType = Enum.RaycastFilterType.Exclude
