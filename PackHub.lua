@@ -45,11 +45,11 @@ local COLOR = {
 	muted = Color3.fromRGB(128, 142, 156),
 	dim = Color3.fromRGB(84, 96, 110),
 	green = Color3.fromRGB(96, 240, 156),
-	cyan = Color3.fromRGB(96, 214, 255),
+	cyan = Color3.fromRGB(86, 142, 255),
 	amber = Color3.fromRGB(255, 206, 100),
 	red = Color3.fromRGB(255, 110, 120),
-	violet = Color3.fromRGB(158, 130, 255),
-	accent = Color3.fromRGB(158, 130, 255),
+	violet = Color3.fromRGB(160, 118, 255),
+	accent = Color3.fromRGB(138, 122, 255),
 	off = Color3.fromRGB(64, 72, 84),
 }
 
@@ -873,6 +873,10 @@ local state = {
 	lastEquipKey = nil,
 	flagsLoaded = false,
 	blacklist = {},
+	autoScan = true,
+	invAll = {},
+	invAllAt = 0,
+	invText = "not scanned yet",
 }
 
 local ui = { tab = "steal" }
@@ -909,6 +913,8 @@ local refreshRoute, refreshAmbient
 local pressButton
 local guiRoot
 local recordHistory
+local refreshInv
+local stripTags
 
 local function putError(text)
 	state.lastError = tostring(text or "")
@@ -1671,7 +1677,7 @@ local function saveFlags()
 	local flags = {
 		steal = state.stealOn, sell = state.sellOn, claim = state.claimOn, tap = state.tapOn,
 		equip = state.equipOn, rebirth = state.rebirthOn, antiAfk = state.antiAfk,
-		autoLoad = state.autoLoad, autoEquip = state.autoEquip,
+		autoLoad = state.autoLoad, autoEquip = state.autoEquip, autoScan = state.autoScan ~= false,
 	}
 	local ok, enc = pcall(function() return service("HttpService"):JSONEncode(flags) end)
 	if ok and type(enc) == "string" then pcall(writefile, FLAGS_FILE, enc) end
@@ -1695,6 +1701,7 @@ local function loadFlags()
 	if not ok or type(dec) ~= "table" then return end
 	state.autoLoad = dec.autoLoad == true
 	if dec.antiAfk == false then state.antiAfk = false end
+	if dec.autoScan == false then state.autoScan = false end
 	if state.autoLoad then
 		state.stealOn = dec.steal == true
 		state.sellOn = dec.sell == true
@@ -1823,10 +1830,11 @@ local function refreshDungeonRefs()
 	if not pg then return refs end
 	pcall(function()
 		for _, d in ipairs(pg:GetDescendants()) do
-			local okT, isT = pcall(function() return d:IsA("TextLabel") end)
+			local okT, isT = pcall(function() return d:IsA("TextLabel") or d:IsA("TextButton") end)
 			if okT and isT then
-				local okV, t = pcall(function() return tostring(d.Text or "") end)
-				if okV and t ~= "" then
+				local okV, rawT = pcall(function() return tostring(d.Text or "") end)
+				local t = okV and stripTags(rawT) or ""
+				if t ~= "" then
 					local lower = t:lower()
 					if lower:find("wave", 1, true) or lower:find("boss incoming", 1, true) or lower:find("skipped", 1, true) then
 						local okVis, vis = pcall(function() return d.Visible end)
@@ -1834,6 +1842,36 @@ local function refreshDungeonRefs()
 					end
 					if lower:find("pity", 1, true) or lower:find("absolute", 1, true) then
 						refs.pity[#refs.pity + 1] = d
+					end
+				end
+			end
+		end
+	end)
+	pcall(function()
+		local stack = { workspace }
+		local n = 0
+		while #stack > 0 and n < 5000 do
+			local node = table.remove(stack)
+			if node then
+				for _, ch in ipairs(node:GetChildren()) do
+					n = n + 1
+					if n > 5000 then break end
+					if ch:IsA("BillboardGui") or ch:IsA("SurfaceGui") then
+						for _, d in ipairs(ch:GetDescendants()) do
+							if d:IsA("TextLabel") or d:IsA("TextButton") then
+								local okV, rawT = pcall(function() return tostring(d.Text or "") end)
+								local t = okV and stripTags(rawT) or ""
+								if t ~= "" then
+									local lower = t:lower()
+									if lower:find("wave", 1, true) then refs.waves[#refs.waves + 1] = d end
+									if lower:find("pity", 1, true) or lower:find("absolute", 1, true) then
+										refs.pity[#refs.pity + 1] = d
+									end
+								end
+							end
+						end
+					elseif ch:IsA("Folder") or ch:IsA("Model") then
+						stack[#stack + 1] = ch
 					end
 				end
 			end
@@ -1920,19 +1958,41 @@ local function readDungeonState(now)
 	end
 	local waveNum, waveText = nil, nil
 	for _, lab in ipairs(refs.waves or {}) do
-		local ok, t = pcall(function() return tostring(lab.Text or "") end)
-		if ok and t ~= "" then
-			local n = t:match("[Ww][Aa][Vv][Ee]%s*(%d+)")
-			if n then
-				local num = tonumber(n)
-				if num and (not waveNum or num > waveNum) then
-					waveNum = num
-					waveText = t
+		local ok, rawT = pcall(function() return tostring(lab.Text or "") end)
+		local t = ok and stripTags(rawT) or ""
+		if t ~= "" then
+			local low = t:lower()
+			if not low:find("counts from", 1, true) then
+				local n = t:match("[Ww][Aa][Vv][Ee]%s*[:#]?%s*(%d+)")
+				if n then
+					local num = tonumber(n)
+					if num and (not waveNum or num > waveNum) then
+						waveNum = num
+						waveText = t
+					end
+				elseif low:find("wave", 1, true) then
+					pcall(function()
+						local p = lab.Parent
+						if p then
+							for _, sib in ipairs(p:GetDescendants()) do
+								if sib:IsA("TextLabel") or sib:IsA("TextButton") then
+									local st = stripTags(tostring(sib.Text or ""))
+									local num = tonumber(st:match("^%s*(%d+)%s*$"))
+									if num and num > 0 and (not waveNum or num > waveNum) then
+										waveNum = num
+										waveText = t .. " " .. st
+									end
+								end
+							end
+						end
+					end)
 				end
 			end
 			local up = t:upper()
 			if up:find("BOSS", 1, true) or up:find("SKIP", 1, true) then
-				if waveText == nil then waveText = t end
+				if waveText == nil or (not waveNum and #t > #waveText) then
+					waveText = t
+				end
 			end
 		end
 	end
@@ -1945,12 +2005,33 @@ local function readDungeonState(now)
 	end
 	if waveText then state.waveText = clip(waveText, 44) end
 	for _, lab in ipairs(refs.pity or {}) do
-		local ok, t = pcall(function() return tostring(lab.Text or "") end)
-		if ok and t ~= "" then
-			local a, b = t:match("(%d+)%s*/%s*(%d+)")
+		local ok, rawT = pcall(function() return tostring(lab.Text or "") end)
+		local t = ok and stripTags(rawT) or ""
+		if t ~= "" then
+			local a, b = t:match("[Pp][Ii][Tt][Yy]%s*[^%d]*(%d+)%s*/%s*(%d+)")
+			if not a then a, b = t:match("(%d+)%s*/%s*(%d+)") end
 			if a and b then
 				state.pity = { cur = tonumber(a), max = tonumber(b), text = clip(t, 34) }
 				break
+			end
+			if t:lower():find("pity", 1, true) then
+				local got = false
+				pcall(function()
+					local p = lab.Parent
+					if p then
+						for _, sib in ipairs(p:GetDescendants()) do
+							if not got and (sib:IsA("TextLabel") or sib:IsA("TextButton")) then
+								local st = stripTags(tostring(sib.Text or ""))
+								local x, y = st:match("(%d+)%s*/%s*(%d+)")
+								if x and y then
+									state.pity = { cur = tonumber(x), max = tonumber(y), text = clip(t .. " " .. st, 34) }
+									got = true
+								end
+							end
+						end
+					end
+				end)
+				if got then break end
 			end
 		end
 	end
@@ -2164,6 +2245,184 @@ local function autoEquipTick(now)
 	else
 		state.equipText = "inventory closed"
 	end
+end
+
+stripTags = function(text)
+	local s = tostring(text or "")
+	if s:find("<", 1, true) then
+		pcall(function() s = s:gsub("<[^>]->", "") end)
+	end
+	return s
+end
+
+local INVENTORY_TAB_WORDS = { "items", "gears", "mounts", "units", "packs", "auras" }
+
+local function findCategoryTabs()
+	local tabs = {}
+	local pg = guiRoot()
+	if not pg then return tabs end
+	pcall(function()
+		local bpg = pg:FindFirstChild("BackpackGui")
+		if not bpg then return end
+		local seen = {}
+		for _, d in ipairs(bpg:GetDescendants()) do
+			local okB, isB = pcall(function() return d:IsA("GuiButton") end)
+			if okB and isB then
+				local hay = ""
+				pcall(function() hay = tostring(d.Name):lower() end)
+				pcall(function()
+					local own = d.Text
+					if type(own) == "string" then hay = hay .. " " .. own:lower() end
+				end)
+				for _, word in ipairs(INVENTORY_TAB_WORDS) do
+					if not seen[word] and hay:find(word, 1, true) then
+						seen[word] = true
+						tabs[#tabs + 1] = { word = word:upper(), btn = d }
+						break
+					end
+				end
+			end
+		end
+	end)
+	return tabs
+end
+
+local function itemImageOf(btn)
+	local img = nil
+	local function readImg(d)
+		if img then return end
+		pcall(function()
+			if d:IsA("ImageLabel") or d:IsA("ImageButton") then
+				local im = d.Image
+				if type(im) == "string" and im ~= "" then
+					img = { image = im, color = d.ImageColor3 }
+					pcall(function()
+						img.offX = d.ImageRectOffset.X
+						img.offY = d.ImageRectOffset.Y
+						img.szX = d.ImageRectSize.X
+						img.szY = d.ImageRectSize.Y
+					end)
+				end
+			end
+		end)
+	end
+	pcall(function()
+		if btn:IsA("ImageLabel") or btn:IsA("ImageButton") then
+			local im = btn.Image
+			if type(im) == "string" and im ~= "" then
+				img = { image = im, color = btn.ImageColor3 }
+				pcall(function()
+					img.offX = btn.ImageRectOffset.X
+					img.offY = btn.ImageRectOffset.Y
+					img.szX = btn.ImageRectSize.X
+					img.szY = btn.ImageRectSize.Y
+				end)
+			end
+		end
+	end)
+	if not img then
+		pcall(function()
+			for _, d in ipairs(btn:GetDescendants()) do
+				if not img and d ~= btn and (d:IsA("ImageLabel") or d:IsA("ImageButton")) then
+					readImg(d)
+				end
+				if img then break end
+			end
+		end)
+	end
+	return img
+end
+
+local function countTextOf(texts)
+	local count = ""
+	for _, raw in ipairs(texts or {}) do
+		local t = tostring(raw)
+		local c = t:match("^%s*[xX](%d+)%s*$")
+		if c then count = "x" .. c; break end
+	end
+	return count
+end
+
+local function scanInventoryAll()
+	local inv = findInventoryRoot()
+	if not inv or not inventoryVisible(inv) then
+		state.invText = "inventory closed"
+		if refreshInv then refreshInv() end
+		return false, "inventory closed"
+	end
+	local tabs = findCategoryTabs()
+	local all = {}
+	local function gather(cat)
+		local items = scanInventory()
+		if not items then return end
+		for _, it in ipairs(items) do
+			local parts = it.texts
+			local label = it.name
+			for _, p in ipairs(parts) do
+				local pl = tostring(p)
+				if not pl:match("^%s*[xX]?%d+%s*$") and #pl > 0 then
+					label = pl
+					break
+				end
+			end
+			all[#all + 1] = {
+				cat = cat, name = clip(label, 26), rawName = it.name,
+				count = countTextOf(parts), texts = parts, score = it.score, rank = it.rank,
+				img = itemImageOf(it.btn), btn = it.btn, key = it.key .. "|" .. cat,
+			}
+		end
+	end
+	if #tabs == 0 then
+		gather("INV")
+	else
+		for _, t in ipairs(tabs) do
+			pcall(function() pressButton(t.btn) end)
+			task.wait(0.14)
+			gather(t.word)
+		end
+	end
+	for i, it in ipairs(all) do it.order = i end
+	state.invAll = all
+	state.invAllAt = os.clock()
+	state.invCount = #all
+	state.invText = ("%d items"):format(#all)
+	if refreshInv then refreshInv() end
+	return true, ("%d items"):format(#all)
+end
+
+local function equipItem(item)
+	if not item or not item.btn or not item.btn.Parent then
+		state.equipText = "item gone — scan again"
+		return false, state.equipText
+	end
+	pcall(function() pressButton(item.btn) end)
+	task.wait(0.16)
+	local equipBtn = nil
+	local inv = findInventoryRoot()
+	if inv then
+		pcall(function()
+			for _, d in ipairs(inv:GetDescendants()) do
+				local okB, isB = pcall(function() return d:IsA("TextButton") or d:IsA("ImageButton") end)
+				if okB and isB then
+					local okV, vis = pcall(function() return d.Visible end)
+					if okV and vis ~= false then
+						local first = ""
+						local texts = guiTextsOf(d)
+						if texts[1] then first = tostring(texts[1]) end
+						local nm = (tostring(d.Name) .. " " .. first):lower()
+						if nm:find("equip", 1, true) and not nm:find("unequip", 1, true) then
+							equipBtn = d
+							break
+						end
+					end
+				end
+			end
+		end)
+	end
+	if equipBtn then pcall(function() pressButton(equipBtn) end) end
+	state.equipText = ("equipped %s%s"):format(clip(item.name, 20), equipBtn and "" or " (pressed)")
+	log("equip · " .. clip(item.name, 26) .. (equipBtn and " · equip button" or ""), "green")
+	return true, state.equipText
 end
 
 -- ============================================================
@@ -2458,9 +2717,22 @@ local function scrollList(parent, name, height)
 	local layout = new("UIListLayout", { Parent = view })
 	layout.SortOrder = Enum.SortOrder.LayoutOrder
 	layout.FillDirection = Enum.FillDirection.Vertical
-	layout.Padding = UDim.new(0, 5)
+	layout.Padding = UDim.new(0, 8)
 	layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
 	return view, autoCanvas(view, layout)
+end
+
+local function addDesc(list, text)
+	return new("TextLabel", {
+		Parent = list, LayoutOrder = 0,
+		Size = UDim2.fromOffset(CARD_W, 28),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.Code, TextSize = 9,
+		Text = tostring(text or ""), TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top,
+		TextColor3 = COLOR.muted,
+	})
 end
 
 local function emptyLabel(view, text)
@@ -2565,6 +2837,15 @@ local stealDefs = {
 			state.autoEquip = v
 			state.equipAt = 0
 			log(v and "auto equip ON" or "auto equip OFF", v and "green" or "muted")
+		end,
+	},
+	{
+		key = "autoScan", title = "Auto scan (built in)",
+		sub = "Scans on its own: dungeon 0.4s · inventory 4s · packs 12s · remotes 20s",
+		get = function() return state.autoScan ~= false end,
+		set = function(v)
+			state.autoScan = v
+			log(v and "auto scan ON" or "auto scan OFF", v and "green" or "muted")
 		end,
 	},
 }
@@ -2815,6 +3096,7 @@ local function setTab(key)
 	if ui.uiView then ui.uiView.Visible = key == "ui" end
 	if ui.dashView then ui.dashView.Visible = key == "dash" end
 	if ui.waveView then ui.waveView.Visible = key == "wave" end
+	if ui.invView then ui.invView.Visible = key == "inv" end
 	if ui.sheet and ui.sheet.Visible then closeSheet() end
 	local render = tabRenderers[key]
 	if render then pcall(render) end
@@ -2962,13 +3244,14 @@ local function buildUI()
 	-- sub-tab row -----------------------------------------------------------------
 	ui.tabs = {}
 	local tabDefs = {
-		{ key = "steal", label = "STEAL", x = 8, w = 44 },
-		{ key = "packs", label = "PACKS", x = 56, w = 44 },
-		{ key = "move", label = "MOVE", x = 104, w = 40 },
-		{ key = "remotes", label = "REMOTES", x = 148, w = 58 },
-		{ key = "ui", label = "UI", x = 210, w = 22 },
-		{ key = "dash", label = "DASH", x = 236, w = 36 },
-		{ key = "wave", label = "WAVE", x = 276, w = 40 },
+		{ key = "steal", label = "STEAL", x = 8, w = 40 },
+		{ key = "packs", label = "PACKS", x = 50, w = 40 },
+		{ key = "inv", label = "INV", x = 92, w = 30 },
+		{ key = "move", label = "MOVE", x = 124, w = 36 },
+		{ key = "remotes", label = "REMOTES", x = 162, w = 50 },
+		{ key = "ui", label = "UI", x = 214, w = 20 },
+		{ key = "dash", label = "DASH", x = 236, w = 34 },
+		{ key = "wave", label = "WAVE", x = 272, w = 34 },
 	}
 	local tabY = EMBED and 3 or 0
 	for _, def in ipairs(tabDefs) do
@@ -2979,7 +3262,7 @@ local function buildUI()
 			Size = UDim2.fromOffset(def.w, 26),
 			BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false,
 			BackgroundColor3 = COLOR.raised,
-			Font = Enum.Font.GothamSemibold, TextSize = 9,
+			Font = Enum.Font.GothamSemibold, TextSize = 8,
 			Text = def.label, TextColor3 = COLOR.muted,
 		})
 		corner(btn, 7)
@@ -3021,6 +3304,7 @@ local function buildUI()
 	local stealList, stealCanvas = scrollList(ui.stealView, "StealList")
 	ui.stealList = stealList
 	ui.updateStealCanvas = stealCanvas
+	addDesc(stealList, "GREEN = on · GRAY = off. Auto steal picks the best luck pack that has a steal prompt, carries it home and places it — a failed target is skipped for 8s.")
 	buildStealView(stealList, 1)
 	for i, def in ipairs(stealDefs) do
 		addToggleRow(stealList, i + 1, def)
@@ -3065,6 +3349,7 @@ local function buildUI()
 	local packList, packCanvas = scrollList(ui.packsView, "PackList")
 	ui.packList = packList
 	ui.updatePackCanvas = packCanvas
+	addDesc(packList, "Scans every zone (stream request) and ranks packs by luck score — tap a row to steal that pack once.")
 	ui.packsEmpty = emptyLabel(ui.packsView, "Press SCAN to stream every zone and rank packs by luck.")
 
 	-- MOVE view --------------------------------------------------------------------
@@ -3091,6 +3376,7 @@ local function buildUI()
 	local moveList, moveCanvas = scrollList(ui.moveView, "MoveList")
 	ui.moveList = moveList
 	ui.updateMoveCanvas = moveCanvas
+	addDesc(moveList, "Verified CFrame hops inside the rate budget — snap-backs lower the pace, clean hops raise it; TEST finds the fastest safe hop step.")
 	ui.moveRows = {
 		mode = addStatRow(moveList, 1, "MODE"),
 		pace = addStatRow(moveList, 2, "PACE"),
@@ -3150,6 +3436,7 @@ local function buildUI()
 	local remList, remCanvas = scrollList(ui.remotesView, "RemList")
 	ui.remList = remList
 	ui.updateRemCanvas = remCanvas
+	addDesc(remList, "Every remote under ReplicatedStorage.Remotes — tap to fire or invoke with args, hold to copy its path.")
 	ui.remEmpty = emptyLabel(ui.remotesView, "No remotes found under ReplicatedStorage.Remotes.")
 	remSearch:GetPropertyChangedSignal("Text"):Connect(function()
 		ui.remSearchText = tostring(remSearch.Text or "")
@@ -3191,6 +3478,7 @@ local function buildUI()
 	local uiList, uiCanvas = scrollList(ui.uiView, "UiList")
 	ui.uiList = uiList
 	ui.updateUiCanvas = uiCanvas
+	addDesc(uiList, "Every button in PlayerGui — tap to press it, hold to copy its path.")
 	ui.uiEmpty = emptyLabel(ui.uiView, "Tap a button to press it · hold to copy its path.")
 	uiSearch:GetPropertyChangedSignal("Text"):Connect(function()
 		ui.uiSearchText = tostring(uiSearch.Text or "")
@@ -3219,6 +3507,7 @@ local function buildUI()
 	local dashList, dashCanvas = scrollList(ui.dashView, "DashList")
 	ui.dashList = dashList
 	ui.updateDashCanvas = dashCanvas
+	addDesc(dashList, "Live state of everything the hub is doing, and an issues block that says what is wrong — COPY sends this report back.")
 	ui.dashRows = {}
 	local dashLabels = {
 		{ "state", "STATE" }, { "task", "TASK" }, { "target", "TARGET" },
@@ -3293,6 +3582,7 @@ local function buildUI()
 	local waveList, waveCanvas = scrollList(ui.waveView, "WaveList")
 	ui.waveList = waveList
 	ui.updateWaveCanvas = waveCanvas
+	addDesc(waveList, "Live dungeon dashboard read from the HUD every 0.4s: wave, waves done, dungeon rewards, pity, hits and drops.")
 	ui.waveRows = {}
 	local waveLabels = {
 		{ "wave", "WAVE" }, { "waveText", "WAVE TEXT" }, { "wavesDone", "WAVES DONE" },
@@ -3304,6 +3594,64 @@ local function buildUI()
 	for i, d in ipairs(waveLabels) do
 		ui.waveRows[d[1]] = addStatRow(waveList, i, d[2])
 	end
+
+	-- INV view: live inventory tiles (icons copied from the game inventory) ----------
+	makeView("invView", "InvView")
+	new("TextLabel", {
+		Parent = ui.invView, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 4), Size = UDim2.fromOffset(220, 14),
+		Font = Enum.Font.GothamBold, TextSize = 10, Text = "INV · your inventory",
+		TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.text,
+	})
+	ui.invDesc = new("TextLabel", {
+		Parent = ui.invView, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 16), Size = UDim2.fromOffset(300, 11),
+		Font = Enum.Font.Code, TextSize = 8,
+		Text = "open the game inventory · auto-scans every 4s",
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.muted,
+	})
+	local invScanBtn = new("TextButton", {
+		Parent = ui.invView,
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0, HEAD_H / 2),
+		Size = UDim2.fromOffset(70, 24),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.cyan,
+		Font = Enum.Font.GothamBold, TextSize = 9, Text = "SCAN",
+		TextColor3 = COLOR.bg,
+	})
+	corner(invScanBtn, 7)
+	invScanBtn.Activated:Connect(function()
+		task.spawn(function()
+			local ok, res = scanInventoryAll()
+			log("inv scan · " .. tostring(res), ok and "green" or "amber")
+		end)
+	end)
+	local invGrid = new("ScrollingFrame", {
+		Parent = ui.invView, Name = "InvGrid",
+		BackgroundTransparency = 1, BorderSizePixel = 0,
+		Position = UDim2.fromOffset(0, HEAD_H),
+		Size = UDim2.fromOffset(BASE_W, LIST_H),
+		CanvasSize = UDim2.new(0, 0, 0, 0),
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		ScrollBarThickness = 3, ScrollBarImageTransparency = 0.4,
+		ScrollBarImageColor3 = COLOR.muted,
+		ClipsDescendants = true,
+	})
+	ui.invGrid = invGrid
+	local invLayout = new("UIGridLayout", { Parent = invGrid })
+	invLayout.CellSize = UDim2.fromOffset(192, 56)
+	invLayout.CellPadding = UDim2.fromOffset(8, 8)
+	invLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	ui.updateInvCanvas = autoCanvas(invGrid, invLayout)
+	ui.invEmpty = new("TextLabel", {
+		Parent = ui.invView, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(20, HEAD_H + 30),
+		Size = UDim2.fromOffset(BASE_W - 40, 60),
+		Font = Enum.Font.Gotham, TextSize = 12, TextWrapped = true,
+		Text = "Open your inventory in the game — items and units show here automatically.",
+		TextXAlignment = Enum.TextXAlignment.Center, TextColor3 = COLOR.muted,
+	})
 
 	-- log bar ----------------------------------------------------------------------
 	local logBar = new("Frame", {
@@ -3927,8 +4275,120 @@ local function refreshWaveRows()
 	rows.equip.Text = tostring(state.equipText)
 end
 
+local function addInvTile(it, order)
+	local tile = new("TextButton", {
+		Parent = ui.invGrid, Name = "Tile", LayoutOrder = order,
+		Size = UDim2.fromOffset(192, 56),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.surface, Text = "",
+	})
+	corner(tile, 10)
+	stroke(tile, (it.rank and it.rank > 0) and COLOR.amber or COLOR.line, 1)
+	local icon = new("ImageLabel", {
+		Parent = tile, Position = UDim2.fromOffset(8, 8), Size = UDim2.fromOffset(40, 40),
+		BackgroundTransparency = 1, Image = "", ScaleType = Enum.ScaleType.Fit,
+	})
+	corner(icon, 6)
+	local hasImage = false
+	if it.img and type(it.img.image) == "string" and it.img.image ~= "" then
+		hasImage = true
+		pcall(function() icon.Image = it.img.image end)
+		pcall(function() if it.img.color then icon.ImageColor3 = it.img.color end end)
+		pcall(function()
+			if it.img.szX and it.img.szX > 0 then
+				icon.ImageRectOffset = Vector2.new(it.img.offX or 0, it.img.offY or 0)
+				icon.ImageRectSize = Vector2.new(it.img.szX, it.img.szY)
+			end
+		end)
+	end
+	if not hasImage then
+		icon.BackgroundTransparency = 0
+		icon.BackgroundColor3 = COLOR.raised
+		new("TextLabel", {
+			Parent = icon, BackgroundTransparency = 1,
+			AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+			Size = UDim2.fromOffset(36, 36),
+			Font = Enum.Font.GothamBold, TextSize = 16,
+			Text = string.sub(tostring(it.name), 1, 1):upper(),
+			TextXAlignment = Enum.TextXAlignment.Center, TextColor3 = COLOR.muted,
+		})
+	end
+	new("TextLabel", {
+		Parent = tile, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(54, 7), Size = UDim2.fromOffset(132, 15),
+		Font = Enum.Font.GothamSemibold, TextSize = 10,
+		Text = tostring(it.name), TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd, TextColor3 = COLOR.text,
+	})
+	local sub = tostring(it.cat or "")
+	if it.count and it.count ~= "" then sub = sub .. " · " .. it.count end
+	new("TextLabel", {
+		Parent = tile, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(54, 24), Size = UDim2.fromOffset(132, 13),
+		Font = Enum.Font.Code, TextSize = 9, Text = sub,
+		TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+		TextColor3 = COLOR.muted,
+	})
+	new("TextLabel", {
+		Parent = tile, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(54, 38), Size = UDim2.fromOffset(132, 11),
+		Font = Enum.Font.Code, TextSize = 8, Text = "tap = equip · hold = copy",
+		TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.dim,
+	})
+	local pressStart = nil
+	tile.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			pressStart = os.clock()
+		end
+	end)
+	tile.Activated:Connect(function()
+		local held = pressStart and (os.clock() - pressStart) or 0
+		pressStart = nil
+		if held >= 0.45 then
+			if copyText(tostring(it.name)) then
+				log("copied · " .. tostring(it.name), "green")
+			else
+				log("clipboard failed", "red")
+			end
+		else
+			local ok, msg = equipItem(it)
+			log("equip · " .. tostring(msg), ok and "green" or "amber")
+		end
+	end)
+	return tile
+end
+
+refreshInv = function()
+	if not ui.invGrid or not ui.invEmpty then return end
+	if ui.invDesc then
+		ui.invDesc.Text = ("%s · %s"):format(
+			tostring(state.invText),
+			state.invAllAt > 0 and ("%.0fs ago"):format(os.clock() - state.invAllAt) or "auto-scans every 4s")
+	end
+	for _, child in ipairs(ui.invGrid:GetChildren()) do
+		if child:IsA("GuiObject") then child:Destroy() end
+	end
+	local list = state.invAll or {}
+	local shown = 0
+	for i, it in ipairs(list) do
+		if i > 96 then break end
+		shown = shown + 1
+		addInvTile(it, i)
+	end
+	ui.invEmpty.Visible = shown == 0
+	if shown == 0 then
+		if state.invText == "inventory closed" then
+			ui.invEmpty.Text = "Inventory is closed in the game — open it once and this tab fills itself."
+		else
+			ui.invEmpty.Text = "Open your inventory in the game — items and units show here automatically."
+		end
+	end
+	if ui.updateInvCanvas then task.defer(ui.updateInvCanvas) end
+end
+
 tabRenderers.steal = function() refreshStealRows() end
 tabRenderers.packs = function() refreshPackList() end
+tabRenderers.inv = function() refreshInv() end
 tabRenderers.move = function() refreshMoveRows() end
 tabRenderers.remotes = function() refreshRemotes() end
 tabRenderers.ui = function() refreshUiList() end
@@ -4073,6 +4533,37 @@ local function startAmbient()
 			end
 			antiAfkTick(now)
 			autoEquipTick(now)
+			if state.autoScan ~= false then
+				if now >= (ui.invAutoAt or 0) then
+					ui.invAutoAt = now + 4
+					local inv = findInventoryRoot()
+					if inv and inventoryVisible(inv) and not ui.invScanning then
+						ui.invScanning = true
+						task.spawn(function()
+							scanInventoryAll()
+							ui.invScanning = false
+						end)
+					end
+				end
+				if now >= (ui.packAutoAt or 0) then
+					ui.packAutoAt = now + 12
+					if (ui.tab == "packs" or state.stealOn) and not state.busy then
+						task.spawn(function()
+							local entries = scanPacks(false)
+							if #entries == 0 then entries = scanPacks(true) end
+							state.packs = entries
+							state.scannedAt = os.clock()
+							if ui.tab == "packs" then refreshPackList() end
+						end)
+					end
+				end
+				if now >= (ui.remAutoAt or 0) then
+					ui.remAutoAt = now + 20
+					remoteCache.at = 0
+					allRemotes()
+					if ui.tab == "remotes" then refreshRemotes() end
+				end
+			end
 			if now >= (ui.waveAt or 0) then
 				ui.waveAt = now + 0.4
 				readDungeonState(now)
@@ -4084,6 +4575,10 @@ local function startAmbient()
 			if ui.tab == "wave" and now >= (ui.waveNext or 0) then
 				ui.waveNext = now + 0.5
 				refreshWaveRows()
+			end
+			if ui.tab == "inv" and now >= (ui.invNext or 0) then
+				ui.invNext = now + 0.5
+				refreshInv()
 			end
 			task.wait(0.1)
 		end

@@ -51,10 +51,10 @@ local COLOR = {
 	muted = Color3.fromRGB(120, 136, 148),
 	dim = Color3.fromRGB(78, 92, 102),
 	green = Color3.fromRGB(116, 255, 154),
-	cyan = Color3.fromRGB(108, 228, 255),
+	cyan = Color3.fromRGB(86, 142, 255),
 	amber = Color3.fromRGB(255, 205, 92),
 	red = Color3.fromRGB(255, 108, 108),
-	accent = Color3.fromRGB(170, 140, 255),
+	accent = Color3.fromRGB(150, 124, 255),
 }
 
 -- Base design size; fitWindow() zooms the whole window to the viewport
