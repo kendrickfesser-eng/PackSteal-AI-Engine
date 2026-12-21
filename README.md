@@ -214,3 +214,42 @@ learned reliability correlates with real outcomes.
   RightControl toggles).
 
 Console: `_G.VPZ.show() / hide() / toggle() / rescan() / copy() / report()`.
+
+
+## TFS HUB — automation + remote / UI / data tools (executor script)
+
+`TFSHub.lua` is a second self-contained, mobile-friendly hub built from the
+VPZ BYPASS scan of the TFS game (Trade, TradeEvent, Shop, Purchase, Gift,
+ThrowGift, CommunityGift, Admin, Cook, CookEvent, CookMove, CarryPlace,
+Climb, Debug, Feedback, GetData + TFSHud / TFSOverlay). Run it from an
+executor:
+
+`loadstring(game:HttpGet("https://raw.githubusercontent.com/kendrickfesser-eng/PackSteal-AI-Engine/main/TFSHub.lua"))()`
+
+* **AUTO tab** — seven toggles, each with its own interval (− / +) and live
+  status: auto pick prompts (pick / huge / colossal / large / big / free /
+  open in reach, `fireproximityprompt` → hold fallback), auto claim
+  (claim / collect buttons), auto accept trades (accept / confirm buttons),
+  auto cook (invokes Cook or fires CookEvent with the saved arguments),
+  CookMove spam (unreliable remote, fast loop), auto HUD buttons (presses the
+  buttons you mark AUTO in the UI tab, or the HUD Auto button), auto tools
+  (equips and activates backpack tools). STOP ALL turns every toggle off.
+* **REMOTES tab** — every remote under `ReplicatedStorage.TFS.Remotes`
+  (falls back to all ReplicatedStorage remotes when the folder is absent)
+  with FUNC / REMOTE / SPAM tags and SPAM · FIRE-ONLY · HOT badges. Tap a
+  card for the fire sheet: comma-separated Lua arguments, FIRE / INVOKE,
+  ×10 burst, CLEAR, the reply or error; arguments are remembered per remote
+  and saved to `tfs_hub_args.txt`. Hold a card (0.45s) to copy its path.
+* **UI tab** — every TextButton / ImageButton in PlayerGui, searchable and
+  grouped by screen (TFSHud, TFSOverlay …). Tap to press it (firesignal →
+  getconnections direct call), hold to mark it AUTO for the HUD auto toggle.
+* **DATA tab** — live ping, streaming, camera and part count; the day cycle
+  (watching ClockTime for a change); bypass clues (namecall hook probe,
+  fire-only count, unreliable remotes, leaderstats, cash-like value objects);
+  player health / WalkSpeed / JumpPower / attributes; GET DATA invokes the
+  GetData remote and shows + copies the reply.
+* **Mobile** — window scales to the viewport, touch-drag on the top bar,
+  34px buttons, a TFS bubble brings the window back after minimize (× closes,
+  RightControl toggles).
+
+Console: `_G.TFS.show() / hide() / toggle() / rescan() / report() / destroy()`.

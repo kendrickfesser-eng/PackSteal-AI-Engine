@@ -179,6 +179,18 @@ else
 	print("FAIL ScriptHub.lua: " .. tostring(shErr))
 end
 
+local tf = io.open("TFSHub.lua", "r")
+assert(tf, "missing TFSHub.lua")
+local tfSrc = tf:read("*a")
+tf:close()
+local tfChunk, tfErr = loadstring(tfSrc, "TFSHub.lua")
+if tfChunk then
+	print("OK   TFSHub.lua (parses raw)")
+else
+	failures = failures + 1
+	print("FAIL TFSHub.lua: " .. tostring(tfErr))
+end
+
 if failures > 0 then
 	print("\n" .. failures .. " failure(s)")
 	os.exit(1)
