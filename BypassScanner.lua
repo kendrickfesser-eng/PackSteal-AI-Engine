@@ -362,7 +362,7 @@ local function pickFreeDir(ch, hrp)
 			local hit = nil
 			pcall(function() hit = workspace:Raycast(hrp.Position + Vector3.new(0, 3, 0), d * 90, rp) end)
 			local free = hit and (hit.Position - hrp.Position).Magnitude or 90
-			if free > bestD then bestD, best = free, d:Unit end
+			if free > bestD then bestD, best = free, d.Unit end
 		end
 	end)
 	return best
