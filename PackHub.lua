@@ -1165,155 +1165,108 @@ local function travelTo(target, opts)
 	local arrive = opts.arrive or 7
 	local maxTime = opts.maxTime or 25
 	local stopWhen = opts.stopWhen
+	local GLIDE_SPEED = 160 -- studs per second: fast smooth glide, no snap-backs
+	local GLIDE_LIFT = 6 -- height above the route while gliding in the air
 	local t0 = os.clock()
-	local blockedAt = os.clock()
-	local last = nil
-	local sideUntil = 0
-	local sideDir = 1
-	local nextRay = 0
-	local nextPath = 0
-	local waypoints = nil
-	local wpIndex = 2
-	local rayParams = nil
-	local function computeWaypoints(from, to)
-		local PS = nil
-		pcall(function() PS = service("PathfindingService") end)
-		if not PS then return nil end
-		local wps = nil
+	local function stopMove()
+		local r, h = getHRP(), getHum()
+		if r and h then
+			pcall(function() h:MoveTo(r.Position) end)
+			pcall(function() h:Move(Vector3.zero, false) end)
+		end
+	end
+	local function aborted()
+		return ui.halt or state.stealAbort
+	end
+	local r0, h0 = getHRP(), getHum()
+	if not (r0 and h0) then move.lastStatus = "no character"; return false, "no_character" end
+	-- route: pathfinding waypoints when the map allows it, otherwise a straight glide
+	local route = {}
+	local PS = nil
+	pcall(function() PS = service("PathfindingService") end)
+	if PS then
 		pcall(function()
 			local path = PS:CreatePath({
 				AgentRadius = 2, AgentHeight = 5, AgentCanJump = true,
-				AgentMaxSlope = 50, WaypointSpacing = 5,
+				AgentMaxSlope = 50, WaypointSpacing = 6,
 			})
-			path:ComputeAsync(from, to)
+			path:ComputeAsync(r0.Position, target)
 			if path.Status == Enum.PathStatus.Success then
-				wps = path:GetWaypoints()
+				for _, wp in ipairs(path:GetWaypoints()) do
+					route[#route + 1] = wp.Position
+				end
 			end
 		end)
-		if wps and #wps > 1 then return wps end
-		return nil
 	end
-	pcall(function()
-		rayParams = RaycastParams.new()
-		rayParams.FilterType = Enum.RaycastFilterType.Exclude
-	end)
-	move.lastStatus = "travel"
-	local function stopMove()
-		local r, h = getHRP(), getHum()
-		if r and h then pcall(function() h:MoveTo(r.Position) end) end
+	if #route < 2 then
+		route = { r0.Position, target }
 	end
-	while os.clock() - t0 < maxTime do
-		local r, h = getHRP(), getHum()
-		if not (r and h) then move.lastStatus = "no character"; return false, "no_character" end
-		if ui.halt or state.stealAbort then stopMove(); move.lastStatus = "halted"; return false, "halted" end
+	route[#route] = target
+	move.lastStatus = "glide · " .. tostring(#route - 1) .. " points"
+	for i = 2, #route do
+		local point = route[i]
+		local isLast = i == #route
+		-- ride above the route while gliding; the last point is the real destination
+		local goal = point
+		if not isLast then goal = point + Vector3.new(0, GLIDE_LIFT, 0) end
+		local hrp, hum = getHRP(), getHum()
+		if not (hrp and hum) then stopMove(); move.lastStatus = "no character"; return false, "no_character" end
+		if aborted() then stopMove(); move.lastStatus = "halted"; return false, "halted" end
 		if stopWhen and stopWhen() then stopMove(); move.lastStatus = "stopped"; return true, "stopped" end
-		if (tonumber(h.Health) or 0) <= 0 then move.lastStatus = "dead"; return false, "dead" end
-		local dist = flatDist(r.Position, target)
-		if dist <= arrive then
-			stopMove()
-			move.lastStatus = "arrived"
-			move.hops = move.hops + 1
-			return true, "arrived"
-		end
-		if r.Position.Y < -200 then
-			move.lastStatus = "fell"
-			pcall(function() h:ChangeState(Enum.HumanoidStateType.Jumping) end)
-			task.wait(0.1)
-			return false, "fell"
-		end
-		-- tap-to-follow: set the point to run at, then run there at the player's own speed
-		-- (Humanoid:MoveTo only). PathfindingService routes around walls; the ray looks ahead.
-		local now = os.clock()
-		local flat = Vector3.new(target.X - r.Position.X, 0, target.Z - r.Position.Z)
-		local goal = target
-		if flat.Magnitude > 0.1 then
-			local dir = flat.Unit
-			if waypoints == nil or now >= nextPath then
-				nextPath = now + 2.5
-				local wps = computeWaypoints(r.Position, target)
-				waypoints = wps
-				wpIndex = 2
-				if not waypoints then
-					move.lastStatus = "walk direct"
-				end
-			end
-			local jumped = false
-			if waypoints then
-				local wp = waypoints[wpIndex]
-				while wp do
-					local near = flatDist(r.Position, wp.Position) <= 3.5
-					local isJump = wp.Action == Enum.PathWaypointAction.Jump
-					if isJump then
-						jumped = true
-						pcall(function()
-							h.Jump = true
-							h:ChangeState(Enum.HumanoidStateType.Jumping)
-						end)
-					end
-					if near and not isJump then
-						wpIndex = wpIndex + 1
-						wp = waypoints[wpIndex]
-					else
-						break
-					end
-				end
-				if wp then goal = wp.Position end
-			end
-			if now >= nextRay then
-				nextRay = now + 0.12
-				pcall(function()
-					if rayParams then
-						rayParams.FilterDescendantsInstances = { r.Parent }
-						local look = Vector3.new(goal.X - r.Position.X, 0, goal.Z - r.Position.Z)
-						if look.Magnitude > 0.2 then
-							local hit = workspace:Raycast(r.Position + Vector3.new(0, 2, 0), look.Unit * 6, rayParams)
-							if hit and hit.Instance then
-								if waypoints == nil and now >= sideUntil then
-									sideDir = -sideDir
-									sideUntil = now + 0.5
-									move.lastStatus = "obstacle " .. tostring(hit.Instance.Name)
-								end
-								if not jumped then
-									jumped = true
-									pcall(function()
-										h.Jump = true
-										h:ChangeState(Enum.HumanoidStateType.Jumping)
-									end)
-								end
-							end
+		if (tonumber(hum.Health) or 0) <= 0 then stopMove(); move.lastStatus = "dead"; return false, "dead" end
+		local from = hrp.Position
+		local delta = goal - from
+		local dist = delta.Magnitude
+		if dist > 1.5 then
+			local flatDir = Vector3.new(delta.X, 0, delta.Z)
+			local look = goal + (flatDir.Magnitude > 0.05 and flatDir.Unit or Vector3.new(0, 0, 1))
+			local cf = nil
+			pcall(function() cf = CFrame.lookAt(goal, look) end)
+			if not cf then cf = CFrame.new(goal) end
+			local dur = math.clamp(dist / GLIDE_SPEED, 0.06, 1.2)
+			local tw = nil
+			pcall(function()
+				tw = TweenService:Create(hrp, TweenInfo.new(dur, Enum.EasingStyle.Linear, Enum.EasingDirection.Out), { CFrame = cf })
+			end)
+			if tw then
+				local okStart = pcall(function() tw:Play() end)
+				if okStart then
+					local segStart = os.clock()
+					while os.clock() - segStart < dur + 0.3 do
+						if aborted() then
+							pcall(function() tw:Cancel() end)
+							stopMove()
+							move.lastStatus = "halted"
+							return false, "halted"
 						end
+						if stopWhen and stopWhen() then
+							pcall(function() tw:Cancel() end)
+							stopMove()
+							move.lastStatus = "stopped"
+							return true, "stopped"
+						end
+						if os.clock() - t0 > maxTime then break end
+						local playing = false
+						pcall(function() playing = tw.PlaybackState == Enum.PlaybackState.Playing end)
+						if not playing then break end
+						task.wait(0.03)
 					end
-				end)
-			end
-			if waypoints == nil and now < sideUntil then
-				goal = r.Position + Vector3.new(-dir.Z, 0, dir.X) * sideDir * 10 + dir * 5
+					move.hops = move.hops + 1
+					move.clean = move.clean + 1
+				end
+			else
+				pcall(function() hrp.CFrame = cf end)
 			end
 		end
-		pcall(function() h:MoveTo(goal) end)
-		if not last then last = r.Position; blockedAt = os.clock() end
-		task.wait(0.08)
-		local r2 = getHRP()
-		if r2 then
-			if (r2.Position - last).Magnitude >= 0.6 then
-				last = r2.Position
-				blockedAt = os.clock()
-				move.hops = move.hops + 1
-				move.clean = move.clean + 1
-			elseif os.clock() - blockedAt > 0.8 then
-				blockedAt = os.clock()
-				nextPath = 0
-				sideDir = -sideDir
-				sideUntil = os.clock() + 0.5
-				pcall(function()
-					h.Jump = true
-					h:ChangeState(Enum.HumanoidStateType.Jumping)
-				end)
-			end
+		if os.clock() - t0 > maxTime then
+			stopMove()
+			move.lastStatus = "timeout"
+			return false, "timeout"
 		end
 	end
 	stopMove()
-	move.lastStatus = "timeout"
-	return false, "timeout"
+	move.lastStatus = "glided"
+	return true, "glided"
 end
 
 -- ---- snap-back speed test (MovementScanner logic) --------------------------
@@ -1575,7 +1528,10 @@ local function grabPack(entry)
 		if ui.halt or state.stealAbort then return false, "off" end
 		local ev, why = carryEvidence()
 		state.carry = ev
-		if ev then return true, why end
+		if ev then
+			pcall(function() local hum = getHum(); if hum then hum:Move(Vector3.zero, false) end end)
+			return true, why
+		end
 		if model.Parent == nil then
 			task.wait(0.04)
 			local ev2, why2 = carryEvidence()
@@ -1605,6 +1561,7 @@ local function grabPack(entry)
 		end
 		task.wait(0.08)
 	end
+	pcall(function() local hum = getHum(); if hum then hum:Move(Vector3.zero, false) end end)
 	return false, "not_confirmed"
 end
 
