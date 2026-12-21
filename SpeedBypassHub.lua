@@ -336,6 +336,13 @@ local function try(kind, speed, ch, hrp, hum, startCF, dir, origWS, lift)
 	local after = hrp.Position
 	local moved = (after - before).Magnitude
 	local expected = speed * (os.clock() - t0)
+	-- stop our own mover before the settle window: drift must show only the server pulling us back
+	pcall(function() if pullAt then pullAt:Destroy() end end)
+	pullAt = nil
+	pcall(function() hum.WalkSpeed = origWS end)
+	pcall(function() hum:Move(Vector3.zero, false); hum:MoveTo(after) end)
+	pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero; hrp.AssemblyAngularVelocity = Vector3.zero end)
+	pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end)
 	task.wait(CFG.settle)
 	local settled = hrp.Position
 	local drift = settled - after
@@ -343,7 +350,6 @@ local function try(kind, speed, ch, hrp, hum, startCF, dir, origWS, lift)
 	local jumped = drift.Magnitude > CFG.snapStuds
 	local ok = moved >= expected * CFG.okRatio and not pulled and not jumped
 	local verdict = ok and "OK" or (pulled and "PULLED BACK" or (jumped and "JUMPED" or "SLOW"))
-	pcall(function() if pullAt then pullAt:Destroy() end end)
 	pcall(function() hum.WalkSpeed = origWS; hum.PlatformStand = false; hrp.Anchored = false end)
 	pcall(function() hrp.CFrame = startCF; hrp.AssemblyLinearVelocity = Vector3.zero end)
 	pcall(function() hum:Move(Vector3.zero, false); hum:MoveTo(startCF.Position) end)
