@@ -1095,75 +1095,65 @@ local function travelTo(target, opts)
 	local maxTime = opts.maxTime or 25
 	local stopWhen = opts.stopWhen
 	local t0 = os.clock()
-	local blocked = 0
-	local side = false
-	local lastSnaps = move.snaps
+	local blockedAt = os.clock()
+	local last = nil
+	local sideUntil = 0
+	local sideDir = 1
 	move.lastStatus = "travel"
+	local function stopMove()
+		local r, h = getHRP(), getHum()
+		if r and h then pcall(function() h:MoveTo(r.Position) end) end
+	end
 	while os.clock() - t0 < maxTime do
 		local r, h = getHRP(), getHum()
 		if not (r and h) then move.lastStatus = "no character"; return false, "no_character" end
-		if stopWhen and stopWhen() then move.lastStatus = "stopped"; return true, "stopped" end
+		if ui.halt then stopMove(); move.lastStatus = "halted"; return true, "halted" end
+		if stopWhen and stopWhen() then stopMove(); move.lastStatus = "stopped"; return true, "stopped" end
 		if (tonumber(h.Health) or 0) <= 0 then move.lastStatus = "dead"; return false, "dead" end
-		snapCheck()
 		local dist = flatDist(r.Position, target)
 		if dist <= arrive then
-			move.lastHop = nil
-			pcall(function()
-				r.AssemblyLinearVelocity = Vector3.zero
-				r.CFrame = CFrame.new(ground(Vector3.new(target.X, r.Position.Y, target.Z)))
-			end)
-			pcall(function() h:MoveTo(Vector3.new(target.X, r.Position.Y, target.Z)) end)
+			stopMove()
 			move.lastStatus = "arrived"
+			move.hops = move.hops + 1
 			return true, "arrived"
 		end
 		if r.Position.Y < -200 then
 			move.lastStatus = "fell"
-			pcall(function() r.CFrame = CFrame.new(ground(target)) end)
-			task.wait(0.05)
+			pcall(function() h:ChangeState(Enum.HumanoidStateType.Jumping) end)
+			task.wait(0.1)
 			return false, "fell"
 		end
-		if ui.walkOnly then
-			return walkTo(target, { arrive = arrive, stopWhen = stopWhen, maxTime = math.max(4, maxTime - (os.clock() - t0)) })
-		end
-		local step = math.min(dist, math.max(1.5, move.frameStep * move.pace), move.singleMax * move.pace)
-		local before = r.Position
-		local dir = Vector3.new(target.X - r.Position.X, 0, target.Z - r.Position.Z)
-		if dir.Magnitude > 0.01 then dir = dir.Unit end
-		local dest = ground(Vector3.new(r.Position.X + dir.X * step, r.Position.Y + 2, r.Position.Z + dir.Z * step))
-		if side then
-			dest = dest + Vector3.new(-dir.Z, 0, dir.X) * 6
-			side = false
-		end
-		pcall(function()
-			r.AssemblyLinearVelocity = Vector3.zero
-			r.CFrame = CFrame.lookAt(dest, dest + Vector3.new(dir.X, 0, dir.Z))
-		end)
-		task.wait()
-		local after = getHRP()
-		if not after then move.lastStatus = "character lost"; return false, "lost" end
-		local moved = (after.Position - before).Magnitude
-		if moved < step * 0.3 then
-			blocked = blocked + 1
-			move.blocked = move.blocked + 1
-			if blocked >= 3 then side = true; blocked = 0 end
-			if move.blocked >= 8 then
-				return walkTo(target, { arrive = arrive, stopWhen = stopWhen, maxTime = math.max(4, maxTime - (os.clock() - t0)) })
-			end
-		else
-			blocked = 0
-			move.hops = move.hops + 1
-			move.clean = move.clean + 1
-			move.lastHop = { from = before, to = after.Position, step = step, t = os.clock() }
-			if move.adaptive and move.clean >= move.rampHops and move.pace < 1 then
-				move.pace = math.min(1, move.pace * move.rampGain)
-				move.clean = 0
+		-- game's own movement only: Humanoid:MoveTo, no CFrame / no velocity / no WalkSpeed writes
+		local goal = target
+		if os.clock() < sideUntil then
+			local flat = Vector3.new(target.X - r.Position.X, 0, target.Z - r.Position.Z)
+			if flat.Magnitude > 0.1 then
+				local dir = flat.Unit
+				goal = r.Position + Vector3.new(-dir.Z, 0, dir.X) * sideDir * 14 + dir * 4
 			end
 		end
-		if move.snaps > lastSnaps then
-			lastSnaps = move.snaps
-			if move.pace <= move.minPace + 0.002 then ui.walkOnly = true end
+		pcall(function() h:MoveTo(goal) end)
+		if not last then last = r.Position; blockedAt = os.clock() end
+		task.wait(0.1)
+		local r2 = getHRP()
+		if r2 then
+			if (r2.Position - last).Magnitude >= 1.2 then
+				last = r2.Position
+				blockedAt = os.clock()
+				move.hops = move.hops + 1
+				move.clean = move.clean + 1
+			elseif os.clock() - blockedAt > 1.0 and os.clock() >= sideUntil then
+				blockedAt = os.clock()
+				sideDir = -sideDir
+				sideUntil = os.clock() + 0.7
+				pcall(function()
+					h.Jump = true
+					h:ChangeState(Enum.HumanoidStateType.Jumping)
+				end)
+			end
 		end
 	end
+	stopMove()
 	move.lastStatus = "timeout"
 	return false, "timeout"
 end
@@ -1549,6 +1539,10 @@ local function stealEntry(entry)
 		stopWhen = function() return entry.model == nil or entry.model.Parent == nil end,
 	})
 	log(("travel to %s: %s"):format(tostring(entry.name), tostring(whyT)), okT and "green" or "amber")
+	if ui.halt then
+		recordHistory(entry, false, "halted", (os.clock() - tStart) * 1000)
+		return false, "halted"
+	end
 	if not (entry.model and entry.model.Parent) then
 		recordHistory(entry, false, "pack gone", (os.clock() - tStart) * 1000)
 		return false, "pack_gone"
@@ -1567,6 +1561,11 @@ local function stealEntry(entry)
 	state.counts.steals = state.counts.steals + 1
 	setPhase("carrying", "cyan")
 	state.task = "travel home"
+	if ui.halt then
+		recordHistory(entry, true, "stolen · halted", (os.clock() - tStart) * 1000)
+		setPhase("idle", "green")
+		return true, "stolen"
+	end
 	local base = ownBase(true)
 	if not base or not base.position then
 		recordHistory(entry, true, "stolen · no base", (os.clock() - tStart) * 1000)
@@ -1580,6 +1579,11 @@ local function stealEntry(entry)
 		stopWhen = function() return not carryEvidence() end,
 	})
 	log(("travel home: %s"):format(tostring(whyH)), okH and "green" or "amber")
+	if ui.halt then
+		recordHistory(entry, true, "halted home", (os.clock() - tStart) * 1000)
+		setPhase("idle", "green")
+		return true, "halted"
+	end
 	if not carryEvidence() then
 		if okH then
 			state.counts.placed = state.counts.placed + 1
@@ -1620,6 +1624,7 @@ end
 local function runStealCycle()
 	if state.busy then return false, "busy" end
 	state.busy = true
+	ui.halt = false
 	local ok, err = pcall(function()
 		setPhase("scanning", "cyan")
 		state.task = "stream zones + scan packs"
@@ -1790,8 +1795,8 @@ local function antiAfkTick(now)
 	local vim = nil
 	pcall(function() vim = service("VirtualInputManager") end)
 	if vim then
-		pcall(function() vim:SendKeyEvent(true, Enum.KeyCode.Space, false, game) end)
-		pcall(function() vim:SendKeyEvent(false, Enum.KeyCode.Space, false, game) end)
+		pcall(function() vim:SendKeyEvent(true, Enum.KeyCode.RightShift, false, game) end)
+		pcall(function() vim:SendKeyEvent(false, Enum.KeyCode.RightShift, false, game) end)
 		sent = true
 	end
 	if not sent then
@@ -2916,11 +2921,12 @@ local function buildStealView(parent, order)
 	corner(stopBtn, 9)
 	stroke(stopBtn, COLOR.line, 1)
 	stopBtn.Activated:Connect(function()
+		ui.halt = true
 		for _, def in ipairs(stealDefs) do
 			if def.get() then def.set(false) end
 		end
 		refreshStealRows()
-		log("all toggles off — current step finishes", "amber")
+		log("all toggles off — movement released", "amber")
 	end)
 	local equipBtn = new("TextButton", {
 		Parent = actions,
@@ -4695,6 +4701,7 @@ local function boot()
 		if state.autoLoad then queueAutoLoad() end
 		if type(HOST) == "table" then
 			HOST.stop = function()
+				ui.halt = true
 				for _, def in ipairs(stealDefs) do def.set(false) end
 				ui.gui = nil
 			end
