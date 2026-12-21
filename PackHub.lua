@@ -874,6 +874,7 @@ local state = {
 	flagsLoaded = false,
 	blacklist = {},
 	autoScan = true,
+	aiFixes = 0,
 	invAll = {},
 	invAllAt = 0,
 	invText = "not scanned yet",
@@ -928,9 +929,10 @@ end
 -- 5. MOVEMENT — verified hops, adaptive pace, snap-back guard
 -- ============================================================
 local move = {
-	pace = 0.6,
+	pace = 0.55,
 	minPace = 0.15,
 	step = 150,
+	frameStep = 15,
 	singleMax = 200,
 	rate = 900,
 	rampHops = 12,
@@ -1090,11 +1092,12 @@ end
 local function travelTo(target, opts)
 	opts = opts or {}
 	local arrive = opts.arrive or 7
-	local maxTime = opts.maxTime or 30
+	local maxTime = opts.maxTime or 25
 	local stopWhen = opts.stopWhen
 	local t0 = os.clock()
 	local blocked = 0
 	local side = false
+	local lastSnaps = move.snaps
 	move.lastStatus = "travel"
 	while os.clock() - t0 < maxTime do
 		local r, h = getHRP(), getHum()
@@ -1116,27 +1119,49 @@ local function travelTo(target, opts)
 		if r.Position.Y < -200 then
 			move.lastStatus = "fell"
 			pcall(function() r.CFrame = CFrame.new(ground(target)) end)
-			task.wait(0.08)
+			task.wait(0.05)
 			return false, "fell"
 		end
-		local step = math.min(dist, move.step * move.pace, move.singleMax * move.pace)
-		if step < 2 then step = math.min(dist, 2) end
-		if not charge(step) then
-			task.wait()
-		else
-			local hopState = doHop(target, step, side)
+		if ui.walkOnly then
+			return walkTo(target, { arrive = arrive, stopWhen = stopWhen, maxTime = math.max(4, maxTime - (os.clock() - t0)) })
+		end
+		local step = math.min(dist, math.max(1.5, move.frameStep * move.pace), move.singleMax * move.pace)
+		local before = r.Position
+		local dir = Vector3.new(target.X - r.Position.X, 0, target.Z - r.Position.Z)
+		if dir.Magnitude > 0.01 then dir = dir.Unit end
+		local dest = ground(Vector3.new(r.Position.X + dir.X * step, r.Position.Y + 2, r.Position.Z + dir.Z * step))
+		if side then
+			dest = dest + Vector3.new(-dir.Z, 0, dir.X) * 6
 			side = false
-			if hopState == "lost" then move.lastStatus = "character lost"; return false, "lost" end
-			if hopState == "blocked" then
-				blocked = blocked + 1
-				move.blocked = move.blocked + 1
-				if blocked >= 2 then side = true; blocked = 0 end
-				if move.blocked >= 6 then
-					return walkTo(target, { arrive = arrive, stopWhen = stopWhen, maxTime = math.max(5, maxTime - (os.clock() - t0)) })
-				end
-			else
-				blocked = 0
+		end
+		pcall(function()
+			r.AssemblyLinearVelocity = Vector3.zero
+			r.CFrame = CFrame.lookAt(dest, dest + Vector3.new(dir.X, 0, dir.Z))
+		end)
+		task.wait()
+		local after = getHRP()
+		if not after then move.lastStatus = "character lost"; return false, "lost" end
+		local moved = (after.Position - before).Magnitude
+		if moved < step * 0.3 then
+			blocked = blocked + 1
+			move.blocked = move.blocked + 1
+			if blocked >= 3 then side = true; blocked = 0 end
+			if move.blocked >= 8 then
+				return walkTo(target, { arrive = arrive, stopWhen = stopWhen, maxTime = math.max(4, maxTime - (os.clock() - t0)) })
 			end
+		else
+			blocked = 0
+			move.hops = move.hops + 1
+			move.clean = move.clean + 1
+			move.lastHop = { from = before, to = after.Position, step = step, t = os.clock() }
+			if move.adaptive and move.clean >= move.rampHops and move.pace < 1 then
+				move.pace = math.min(1, move.pace * move.rampGain)
+				move.clean = 0
+			end
+		end
+		if move.snaps > lastSnaps then
+			lastSnaps = move.snaps
+			if move.pace <= move.minPace + 0.002 then ui.walkOnly = true end
 		end
 	end
 	move.lastStatus = "timeout"
@@ -1240,8 +1265,10 @@ local function runSnapTest()
 		move.testing = false
 		if bestStep then
 			move.step = bestStep
-			move.pace = 0.6
+			move.frameStep = math.min(15, bestStep)
+			move.pace = 0.55
 			move.clean = 0
+			ui.walkOnly = false
 			state.testText = ("safe step %d studs"):format(bestStep)
 			log("snap test done · safe hop step = " .. tostring(bestStep) .. " studs", "green")
 		else
@@ -1393,12 +1420,12 @@ local function grabPack(entry)
 	end)
 	local t0 = os.clock()
 	local attempts = 0
-	while os.clock() - t0 < 3.2 do
+	while os.clock() - t0 < 1.6 do
 		local ev, why = carryEvidence()
 		state.carry = ev
 		if ev then return true, why end
 		if model.Parent == nil then
-			task.wait(0.08)
+			task.wait(0.04)
 			local ev2, why2 = carryEvidence()
 			if ev2 then return true, why2 end
 			return true, "pack_removed"
@@ -1406,7 +1433,7 @@ local function grabPack(entry)
 		local now = os.clock()
 		if now >= (entry.nextPromptAt or 0) then
 			attempts = attempts + 1
-			entry.nextPromptAt = now + 0.45
+			entry.nextPromptAt = now + 0.22
 			if attempts % 2 == 1 then
 				firePrompt(prompt)
 			else
@@ -1623,42 +1650,46 @@ local function runStealCycle()
 		if refreshPackList then refreshPackList() end
 		if #entries == 0 then
 			state.lastResult = "no packs found"
-			log("no packs found — streaming may hide them; try SCAN ALL", "amber")
+			log("self-fix · no packs found → next scan streams again", "amber")
 			return
 		end
-		local target = nil
-		local now = os.clock()
-		for _, e in ipairs(entries) do
-			if e.model and e.model.Parent and e.stealPrompt
-				and (not state.blacklist[e.model] or state.blacklist[e.model] < now) then
-				target = e
+		local tries = 0
+		local lastWhy = "no target"
+		while tries < 2 do
+			tries = tries + 1
+			local target = nil
+			local now = os.clock()
+			for pass = 1, 2 do
+				for _, e in ipairs(entries) do
+					if e.model and e.model.Parent
+						and (not state.blacklist[e.model] or state.blacklist[e.model] < now)
+						and (pass == 2 or e.stealPrompt) then
+						target = e
+						break
+					end
+				end
+				if target then break end
+			end
+			if not target then
+				lastWhy = "no target"
 				break
 			end
-		end
-		if not target then
-			for _, e in ipairs(entries) do
-				if e.model and e.model.Parent
-					and (not state.blacklist[e.model] or state.blacklist[e.model] < now) then
-					target = e
-					break
-				end
+			state.task = "steal " .. tostring(target.name)
+			local t0 = os.clock()
+			local okS, whyS = stealEntry(target)
+			state.lastResult = tostring(whyS or "?")
+			if okS then
+				log("cycle done · " .. tostring(whyS), "green")
+				setPhase("idle", "green")
+				return
 			end
-		end
-		if not target then
-			state.lastResult = "no target"
-			return
-		end
-		state.task = "steal " .. tostring(target.name)
-		local okS, whyS = stealEntry(target)
-		state.lastResult = tostring(whyS or "?")
-		if okS then
-			log("cycle done · " .. tostring(whyS), "green")
-			setPhase("idle", "green")
-		else
+			lastWhy = tostring(whyS or "?")
 			state.blacklist[target.model] = os.clock() + 8
-			putError("cycle failed · " .. tostring(whyS))
-			setPhase("idle", "amber")
+			state.aiFixes = (state.aiFixes or 0) + 1
+			log(("self-fix · try %d failed (%s · %.1fs) → next target"):format(tries, lastWhy, os.clock() - t0), "amber")
 		end
+		putError("cycle failed · " .. lastWhy)
+		setPhase("idle", "amber")
 	end)
 	state.busy = false
 	if not ok then
@@ -2838,15 +2869,6 @@ local stealDefs = {
 			state.autoEquip = v
 			state.equipAt = 0
 			log(v and "auto equip ON" or "auto equip OFF", v and "green" or "muted")
-		end,
-	},
-	{
-		key = "autoScan", title = "Auto scan (built in)",
-		sub = "Scans on its own: dungeon 0.4s · inventory 4s · packs 12s · remotes 20s",
-		get = function() return state.autoScan ~= false end,
-		set = function(v)
-			state.autoScan = v
-			log(v and "auto scan ON" or "auto scan OFF", v and "green" or "muted")
 		end,
 	},
 }
@@ -4502,6 +4524,7 @@ local function buildSheet(root)
 end
 
 local function startAmbient()
+	ui.tickAt = os.clock()
 	task.spawn(function()
 		while ui.gui ~= nil and ui.gui.Parent ~= nil do
 			local now = os.clock()
@@ -4534,7 +4557,7 @@ local function startAmbient()
 			end
 			antiAfkTick(now)
 			autoEquipTick(now)
-			if state.autoScan ~= false then
+			do
 				if now >= (ui.invAutoAt or 0) then
 					ui.invAutoAt = now + 4
 					local inv = findInventoryRoot()
@@ -4581,7 +4604,32 @@ local function startAmbient()
 				ui.invNext = now + 0.5
 				refreshInv()
 			end
-			task.wait(0.1)
+			if move.snaps > (ui.snapsSeen or 0) then
+				ui.snapsSeen = move.snaps
+				ui.autoTunePending = true
+			end
+			if ui.autoTunePending and not state.busy and not move.testing and now >= (ui.autoTuneAt or 0) then
+				ui.autoTunePending = false
+				ui.autoTuneAt = now + 15
+				state.aiFixes = (state.aiFixes or 0) + 1
+				log("self-fix · snap-back seen → auto snap test", "amber")
+				runSnapTest()
+			end
+			ui.tickAt = os.clock()
+			task.wait(0.05)
+		end
+	end)
+end
+
+local function startWatchdog()
+	task.spawn(function()
+		while ui.gui ~= nil and ui.gui.Parent ~= nil do
+			task.wait(1)
+			if ui.tickAt and os.clock() - ui.tickAt > 2 then
+				state.aiFixes = (state.aiFixes or 0) + 1
+				log("self-fix · AI loop restarted", "amber")
+				startAmbient()
+			end
 		end
 	end)
 end
@@ -4638,6 +4686,7 @@ local function boot()
 
 	if EMBED then
 		startAmbient()
+		startWatchdog()
 		refreshStealRows()
 		refreshMoveRows()
 		refreshPackList()
@@ -4671,6 +4720,7 @@ local function boot()
 	startInput()
 	setWindowVisible(true)
 	startAmbient()
+	startWatchdog()
 	refreshStealRows()
 	refreshMoveRows()
 	refreshPackList()
