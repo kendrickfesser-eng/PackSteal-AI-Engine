@@ -445,7 +445,7 @@ local function promptText(d)
 	return (action .. " " .. object .. " " .. tostring(d.Name)):lower()
 end
 
-local function stealPromptOf(model)
+local function stealPromptOf(model, nearPos)
 	local found = nil
 	if not model then return nil end
 	pcall(function()
@@ -460,7 +460,46 @@ local function stealPromptOf(model)
 			end
 		end
 	end)
-	return found
+	if found or not nearPos then return found end
+	-- zone packs keep their prompt on the stage hitbox, not under the pack: look around the pack
+	local best, bestDist = nil, 26
+	local scopes = {}
+	pcall(function()
+		local cur = model
+		for _ = 1, 3 do
+			if cur and cur.Parent then
+				cur = cur.Parent
+				scopes[#scopes + 1] = cur
+			end
+		end
+	end)
+	for _, scope in ipairs(scopes) do
+		pcall(function()
+			for _, d in ipairs(scope:GetDescendants()) do
+				if d:IsA("ProximityPrompt") and d.Parent then
+					local text = promptText(d)
+					if text:find("steal", 1, true) or text:find("grab", 1, true)
+						or text:find("take", 1, true) or text:find("pick", 1, true) then
+						local p = d.Parent
+						local ppos = nil
+						local depth = 0
+						while p and depth < 3 do
+							if p:IsA("BasePart") then ppos = p.Position; break end
+							if p:IsA("Attachment") then ppos = p.WorldPosition; break end
+							p = p.Parent
+							depth = depth + 1
+						end
+						if ppos then
+							local dist = (ppos - nearPos).Magnitude
+							if dist < bestDist then best, bestDist = d, dist end
+						end
+					end
+				end
+			end
+		end)
+		if best then break end
+	end
+	return best or found
 end
 
 -- where the prompt actually sits (the part you have to stand next to)
@@ -682,7 +721,7 @@ local function validatePack(model, ownPlot)
 	if not pos then return nil end
 	local id = nil
 	pcall(function() id = model:GetAttribute("PackId") or model:GetAttribute("PackUID") end)
-	local prompt = stealPromptOf(model)
+	local prompt = stealPromptOf(model, pos)
 	local tagged = false
 	pcall(function()
 		local cs = service("CollectionService")
@@ -959,12 +998,12 @@ local state = {
 	invText = "not scanned yet",
 	autoTrain = true,
 	trainCooldownUntil = 0,
-	glideSpeed = 200,
+	glideSpeed = 240,
 	glidePause = 0.08,
 	snapBacks = 0,
 	slowModeOff = false,
 	turboOn = false,
-	turboSpeed = 240,
+	turboSpeed = 320,
 	turboWalk = 60,
 	turboStep = 0,
 	turboSaved = nil,
@@ -1191,13 +1230,12 @@ local function travelTo(target, opts)
 	local arrive = opts.arrive or 7
 	local maxTime = opts.maxTime or 25
 	local stopWhen = opts.stopWhen
-	local GLIDE_LIFT = 6 -- height above the route while gliding in the air
-	-- RAY HUB: a CFrame glide is what the server lets through up to 240 studs/s (tween 240 → drift 0.4;
-	-- tween 320 → pulled back 88.7). No physics mover, no CanCollide changes, no WalkSpeed writes.
-	local glideSpeed = tonumber(state.glideSpeed) or 200
+	-- anchored floor glide: the character is anchored (Anchored = true) so the server cannot push or pull it,
+	-- and the CFrame tween slides it along the floor. RAY HUB: a CFrame glide is clean to 240, 320 gets pulled.
+	local glideSpeed = tonumber(state.glideSpeed) or 240
 	local microStep = 0
 	if state.turboOn then
-		glideSpeed = tonumber(state.turboSpeed) or 240
+		glideSpeed = tonumber(state.turboSpeed) or 320
 		microStep = tonumber(state.turboStep) or 0
 	end
 	local t0 = os.clock()
@@ -1208,11 +1246,34 @@ local function travelTo(target, opts)
 			pcall(function() h:Move(Vector3.zero, false) end)
 		end
 	end
+	local anchorSaved = nil
+	local function setAnchored(on)
+		local r = getHRP()
+		if not r then return end
+		if on then
+			if anchorSaved ~= nil then return end
+			local was = false
+			local okA, val = pcall(function() return r.Anchored end)
+			if okA then was = val == true end
+			if pcall(function() r.Anchored = true end) then anchorSaved = was end
+		else
+			if anchorSaved == nil then return end
+			local was = anchorSaved
+			anchorSaved = nil
+			pcall(function() r.Anchored = was end)
+		end
+	end
+	local function finish()
+		setAnchored(false)
+		stopMove()
+	end
 	local function aborted()
 		return ui.halt or state.stealAbort
 	end
 	local r0, h0 = getHRP(), getHum()
 	if not (r0 and h0) then move.lastStatus = "no character"; return false, "no_character" end
+	local lift = 3 -- the character stays on the floor: only its standing height above the waypoint
+	pcall(function() lift = math.clamp((tonumber(h0.HipHeight) or 2), 0, 6) + 1 end)
 	-- route: pathfinding waypoints when the map allows it, otherwise a straight glide
 	local route = {}
 	local PS = nil
@@ -1236,17 +1297,18 @@ local function travelTo(target, opts)
 	end
 	route[#route] = target
 	move.lastStatus = "glide · " .. tostring(#route - 1) .. " points"
+	setAnchored(true)
 	for i = 2, #route do
 		local point = route[i]
 		local isLast = i == #route
-		-- ride above the route while gliding; the last point is the real destination
+		-- on the floor: waypoints sit at the floor, so lift only by the standing height; the last point is the target
 		local goal = point
-		if not isLast then goal = point + Vector3.new(0, GLIDE_LIFT, 0) end
+		if not isLast then goal = point + Vector3.new(0, lift, 0) end
 		local hrp, hum = getHRP(), getHum()
-		if not (hrp and hum) then stopMove(); move.lastStatus = "no character"; return false, "no_character" end
-		if aborted() then stopMove(); move.lastStatus = "halted"; return false, "halted" end
-		if stopWhen and stopWhen() then stopMove(); move.lastStatus = "stopped"; return true, "stopped" end
-		if (tonumber(hum.Health) or 0) <= 0 then stopMove(); move.lastStatus = "dead"; return false, "dead" end
+		if not (hrp and hum) then finish(); move.lastStatus = "no character"; return false, "no_character" end
+		if aborted() then finish(); move.lastStatus = "halted"; return false, "halted" end
+		if stopWhen and stopWhen() then finish(); move.lastStatus = "stopped"; return true, "stopped" end
+		if (tonumber(hum.Health) or 0) <= 0 then finish(); move.lastStatus = "dead"; return false, "dead" end
 		local from = hrp.Position
 		local delta = goal - from
 		local dist = delta.Magnitude
@@ -1277,16 +1339,16 @@ local function travelTo(target, opts)
 						local segStart = os.clock()
 						local lastCheck = segStart
 						local checkPos = hrp.Position
-						while os.clock() - segStart < dur + 0.3 do
+						while true do
 							if aborted() then
 								pcall(function() tw:Cancel() end)
-								stopMove()
+								finish()
 								move.lastStatus = "halted"
 								return false, "halted"
 							end
 							if stopWhen and stopWhen() then
 								pcall(function() tw:Cancel() end)
-								stopMove()
+								finish()
 								move.lastStatus = "stopped"
 								return true, "stopped"
 							end
@@ -1297,15 +1359,15 @@ local function travelTo(target, opts)
 								local cur = getHRP()
 								if cur then
 									local moved = cur.Position - checkPos
-									if unit.Magnitude > 0.05 and moved.Magnitude > 3 and moved:Dot(unit) < -2 then
+									if unit.Magnitude > 0.05 and moved.Magnitude > 4 and moved:Dot(unit) < -3 then
 										pcall(function() tw:Cancel() end)
 										state.snapBacks = (state.snapBacks or 0) + 1
-										state.turboSpeed = math.max(60, math.floor((tonumber(state.turboSpeed) or 240) * 0.85))
-										state.glideSpeed = math.max(30, math.floor((tonumber(state.glideSpeed) or 200) * 0.9))
+										state.turboSpeed = math.max(60, math.floor((tonumber(state.turboSpeed) or 320) * 0.9))
+										state.glideSpeed = math.max(30, math.floor((tonumber(state.glideSpeed) or 240) * 0.92))
 										state.glidePause = math.min(0.25, (tonumber(state.glidePause) or 0.08) + 0.02)
 										move.lastStatus = "snap-back mid-glide → slower"
-										log(("anti-cheat · snapped back mid-glide → glide %d · pause %.2fs"):format(
-											state.turboSpeed, state.glidePause), "amber")
+										log(("anti-cheat · snapped back mid-glide → glide %d"):format(
+											state.turboSpeed), "amber")
 										curFrom = cur.Position
 										remaining = (goal - curFrom).Magnitude
 										snapped = true
@@ -1317,24 +1379,18 @@ local function travelTo(target, opts)
 							local playing = false
 							pcall(function() playing = tw.PlaybackState == Enum.PlaybackState.Playing end)
 							if not playing then break end
-							if os.clock() - segStart < dur - 0.02 then task.wait(0.02) else task.wait(0.01) end
+							local left = dur - (os.clock() - segStart)
+							if left <= 0 then break end
+							task.wait(math.min(0.03, left))
 						end
 						if not snapped then
 							move.hops = move.hops + 1
 							move.clean = move.clean + 1
 						end
 						if not snapped and microStep > 0 and remaining > 0.5 then
-							-- stop-go (only with micro-steps on): zero velocity so per-window distance checks reset
+							-- stop-go (only with micro-steps on): hold still so per-window distance checks reset
 							local pause = tonumber(state.glidePause) or 0.06
-							if pause > 0 then
-								pcall(function()
-									local h2 = getHum()
-									local r2 = getHRP()
-									if h2 then h2:Move(Vector3.zero, false) end
-									if r2 then r2.AssemblyLinearVelocity = Vector3.zero end
-								end)
-								task.wait(pause)
-							end
+							if pause > 0 then task.wait(pause) end
 						end
 					end
 				else
@@ -1343,26 +1399,27 @@ local function travelTo(target, opts)
 				if not snapped then
 					curFrom = segGoal
 					remaining = (goal - curFrom).Magnitude
+					if os.clock() - t0 > maxTime then remaining = 0 end
 				end
 				if aborted() then
-					stopMove()
+					finish()
 					move.lastStatus = "halted"
 					return false, "halted"
 				end
 				if stopWhen and stopWhen() then
-					stopMove()
+					finish()
 					move.lastStatus = "stopped"
 					return true, "stopped"
 				end
 			end
 		end
 		if os.clock() - t0 > maxTime then
-			stopMove()
+			finish()
 			move.lastStatus = "timeout"
 			return false, "timeout"
 		end
 	end
-	stopMove()
+	finish()
 	-- snap-back check: if the server pulled us back, learn the sweet-spot speed and slow down
 	if not aborted() and not (stopWhen and stopWhen()) then
 		local pBefore = getHRP() and getHRP().Position or nil
@@ -1372,14 +1429,14 @@ local function travelTo(target, opts)
 			local pulled = (pAfter - pBefore).Magnitude
 			if pulled > 6 and (pAfter - target).Magnitude > 5 then
 				state.snapBacks = (state.snapBacks or 0) + 1
-				state.glideSpeed = math.max(30, math.floor((tonumber(state.glideSpeed) or 200) * 0.8))
-				state.turboSpeed = math.max(60, math.floor((tonumber(state.turboSpeed) or 240) * 0.8))
+				state.glideSpeed = math.max(30, math.floor((tonumber(state.glideSpeed) or 240) * 0.85))
+				state.turboSpeed = math.max(60, math.floor((tonumber(state.turboSpeed) or 320) * 0.85))
 				state.glidePause = math.min(0.25, (tonumber(state.glidePause) or 0.06) + 0.03)
 				log(("anti-cheat · snap-back %s studs → glide %d · pause %.2fs"):format(
 					fmt(pulled), state.turboSpeed, state.glidePause), "amber")
 			elseif state.turboOn then
-				-- no snap-back: edge the sweet spot up a little (a CFrame glide got pulled back at 320)
-				state.turboSpeed = math.min(240, (tonumber(state.turboSpeed) or 240) + 6)
+				-- no snap-back: edge the sweet spot up a little (a CFrame glide got pulled back at 320 unanchored)
+				state.turboSpeed = math.min(360, (tonumber(state.turboSpeed) or 320) + 6)
 			end
 		end
 	end
@@ -1591,24 +1648,48 @@ local function firePrompt(prompt)
 	return true
 end
 
-local function carryEvidence()
+local function carryEvidence(model)
 	local c, why = isCarrying()
 	if c then return true, why end
 	local ok, char = pcall(function() return LP and LP.Character end)
 	if ok and char then
-		local okC, kids = pcall(function() return char:GetChildren() end)
+		if model and model.Parent then
+			local okD, under = pcall(function() return model:IsDescendantOf(char) end)
+			if okD and under then return true, "model:under_char" end
+		end
+		local okC, kids = pcall(function() return char:GetDescendants() end)
 		if okC and kids then
 			for _, ch in ipairs(kids) do
-				local okA, id = pcall(function() return ch:GetAttribute("PackId") end)
-				if okA and id ~= nil then return true, "char:" .. tostring(ch.Name) end
-				local ln = ""
-				pcall(function() ln = tostring(ch.Name):lower() end)
-				if ln:find("pack", 1, true) or ln:find("unit", 1, true) then
-					return true, "char:" .. tostring(ch.Name)
+				if ch ~= char then
+					local okA, id = pcall(function() return ch:GetAttribute("PackId") end)
+					if okA and id ~= nil then return true, "char:" .. tostring(ch.Name) end
+					if ch:IsA("BasePart") or ch:IsA("Model") then
+						local ln = ""
+						pcall(function() ln = tostring(ch.Name):lower() end)
+						if ln:find("pack", 1, true) or ln:find("unit", 1, true) then
+							return true, "char:" .. tostring(ch.Name)
+						end
+					end
 				end
 			end
 		end
 	end
+	-- any player attribute that names the pack being carried (boolean, text or id)
+	local found = nil
+	pcall(function()
+		for k, v in pairs(LP:GetAttributes()) do
+			local key = tostring(k):lower()
+			if key:find("pack", 1, true) or key:find("steal", 1, true) or key:find("carry", 1, true) or key:find("hold", 1, true) then
+				if v == true then
+					found = tostring(k) .. "=true"
+				elseif type(v) == "string" and v ~= "" and v:lower() ~= "none" and v:lower() ~= "false" and v ~= "0" then
+					found = tostring(k) .. "=" .. tostring(v)
+				end
+				if found then break end
+			end
+		end
+	end)
+	if found then return true, "attr:" .. found end
 	return false, "none"
 end
 
@@ -1628,7 +1709,7 @@ local function grabPack(entry)
 	if not model or not model.Parent then return false, "gone" end
 	local prompt = entry.stealPrompt
 	if not (prompt and prompt.Parent) then
-		prompt = stealPromptOf(model)
+		prompt = stealPromptOf(model, entry.position or entry.promptPos)
 		entry.stealPrompt = prompt
 	end
 	if not prompt or not prompt.Parent then return false, "no prompt" end
@@ -1639,12 +1720,35 @@ local function grabPack(entry)
 		prompt.HoldDuration = math.min(tonumber(prompt.HoldDuration) or 0, 0.2)
 	end)
 	entry.promptPos = promptAnchor(prompt) or entry.promptPos
+	-- let the server copy of the character catch up to where we landed before the prompt is fired:
+	-- while the game's movement grace target is still behind, hold still and wait for it to arrive
+	local anchor0 = promptAnchor(prompt) or entry.promptPos or entry.position
+	local syncStart = os.clock()
+	local reglided = false
+	while os.clock() - syncStart < 1.5 do
+		if ui.halt or state.stealAbort then return false, "off" end
+		local rNow = getHRP()
+		local gt = nil
+		pcall(function() gt = LP:GetAttribute("MovementGraceTarget") end)
+		local farGrace = false
+		local farAnchor = false
+		if rNow then
+			if type(gt) == "Vector3" then farGrace = (gt - rNow.Position).Magnitude > 10 end
+			if anchor0 then farAnchor = flatDist(rNow.Position, anchor0) > 8 end
+		end
+		if not farGrace and not farAnchor then break end
+		if farAnchor and not reglided and anchor0 then
+			reglided = true
+			pcall(function() travelTo(anchor0, { arrive = 2, maxTime = 8 }) end)
+		end
+		task.wait(0.12)
+	end
 	local t0 = os.clock()
 	local attempts = 0
 	local lastWalk = 0
 	while os.clock() - t0 < 3.2 do
 		if ui.halt or state.stealAbort then return false, "off" end
-		local ev, why = carryEvidence()
+		local ev, why = carryEvidence(model)
 		state.carry = ev
 		if ev then
 			pcall(function() local hum = getHum(); if hum then hum:Move(Vector3.zero, false) end end)
@@ -1652,7 +1756,7 @@ local function grabPack(entry)
 		end
 		if model.Parent == nil then
 			task.wait(0.04)
-			local ev2, why2 = carryEvidence()
+			local ev2, why2 = carryEvidence(model)
 			if ev2 then return true, why2 end
 			return true, "pack_removed"
 		end
@@ -2199,7 +2303,7 @@ local function stealEntry(entry)
 	state.targetText = ("%s · luck %s · %s"):format(
 		tostring(entry.name), tostring(entry.luck), entry.stage and tostring(entry.stage) or "?")
 	if not (entry.stealPrompt and entry.stealPrompt.Parent) then
-		entry.stealPrompt = stealPromptOf(entry.model)
+		entry.stealPrompt = stealPromptOf(entry.model, entry.position or entry.promptPos)
 	end
 	if not entry.stealPrompt then
 		recordHistory(entry, false, "no steal prompt", 0)
@@ -4321,7 +4425,7 @@ local stealDefs = {
 	},
 	{
 		key = "turbo", title = "Turbo speed bypass",
-		sub = "CFrame glide 240 (the speed the server lets through) + sethiddenproperty WalkSpeed 60 · learns the sweet spot from snap-backs (slows down, edges back up)",
+		sub = "Anchored floor glide at 240/320 studs/s (no physics, no snap-back) + sethiddenproperty WalkSpeed 60 · learns from snap-backs",
 		get = function() return state.turboOn == true end,
 		set = function(v)
 			state.turboOn = v
