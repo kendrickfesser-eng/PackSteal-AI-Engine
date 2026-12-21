@@ -2204,7 +2204,8 @@ local function runStealCycle()
 		end
 		local tries = 0
 		local lastWhy = "no target"
-		while tries < 4 do
+		local tried = {}
+		while tries < 5 do
 			if state.stealAbort or ui.halt then
 				lastWhy = "halted"
 				break
@@ -2212,12 +2213,18 @@ local function runStealCycle()
 			tries = tries + 1
 			local target = nil
 			local now = os.clock()
-			for pass = 1, 3 do
+			local function okPick(e, pass)
+				if not (e.model and e.model.Parent) then return false end
+				if tried[e.model] then return false end
+				if state.blacklist[e.model] and state.blacklist[e.model] >= now then return false end
+				if pass == 0 then return e.inZone == true and e.stealPrompt ~= nil and e.stage ~= state.lastStage end
+				if pass == 1 then return e.inZone == true and e.stealPrompt ~= nil end
+				if pass == 2 then return e.stealPrompt ~= nil end
+				return true
+			end
+			for pass = 0, 3 do
 				for _, e in ipairs(entries) do
-					if e.model and e.model.Parent
-						and (not state.blacklist[e.model] or state.blacklist[e.model] < now)
-						and (pass == 3 or e.stealPrompt)
-						and (pass >= 2 or e.inZone) then
+					if okPick(e, pass) then
 						target = e
 						break
 					end
@@ -2228,17 +2235,22 @@ local function runStealCycle()
 				lastWhy = "no target"
 				break
 			end
+			tried[target.model] = true
 			state.task = "steal " .. tostring(target.name)
 			local t0 = os.clock()
 			local okS, whyS = stealEntry(target)
 			state.lastResult = tostring(whyS or "?")
 			if okS then
+				-- stolen: do not loop on the same pack again, remember the zone so the next one differs
+				state.blacklist[target.model] = os.clock() + 120
+				state.lastStage = target.stage
 				log("cycle done · " .. tostring(whyS), "green")
 				setPhase("idle", "green")
 				return
 			end
 			lastWhy = tostring(whyS or "?")
-			state.blacklist[target.model] = os.clock() + 8
+			state.blacklist[target.model] = os.clock() + 90
+			state.lastStage = target.stage
 			state.aiFixes = (state.aiFixes or 0) + 1
 			log(("self-fix · try %d failed (%s · %.1fs) → next target"):format(tries, lastWhy, os.clock() - t0), "amber")
 		end
