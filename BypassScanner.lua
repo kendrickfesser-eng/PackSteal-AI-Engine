@@ -467,7 +467,7 @@ local function selfTest()
 			moved, expected, okMove, snapped = 0, m.speed, false, false
 		end
 		if okMove then
-			local perSec = (moved :: number) / 1.0
+			local perSec = moved / 1.0
 			if not best or perSec > best.perSec then
 				best = { idx = i, name = m.name, perSec = perSec, moved = moved }
 				selfBest = best
