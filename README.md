@@ -153,20 +153,22 @@ learned reliability correlates with real outcomes.
 
 ## VPZ HUB — mobile game scanner (executor script)
 
-`ScriptHub.lua` is a self-contained, mobile-friendly scanner hub — one window
-with tabs SCANNER · BYPASS · SEND · TFS, no Rayfield, no PackAI dependency.
+`ScriptHub.lua` is a self-contained, mobile-friendly scanner hub — one modern
+window (logo tile, auto-laid tab pills, gradient divider, pill bubble when
+minimized) with tabs SCANNER · BYPASS · SEND plus one tab per game we support.
 Run it from an executor:
 
 `loadstring(game:HttpGet("https://raw.githubusercontent.com/kendrickfesser-eng/PackSteal-AI-Engine/main/ScriptHub.lua"))()`
 
-* **TFS tab** — a separate tab beside the scanner tabs: on first open it loads
-  `TFSHub.lua` from this repo and mounts it inside the same window (AUTO ·
-  REMOTES · UI · DATA · LOAD sub-tabs, no second window). If the download or
-  compile fails the tab shows the error and retries on the next tap; the
-  scanner's tables sit untouched while it is open.
-* **LOAD sub-tab** (inside TFS) — loads the scripts we built from the repo in
-  any game: TFS HUB, VPZ HUB (reload), ANIME PACK HUB, MOVEMENT SCANNER,
-  OVERFLOW.CX — plus a URL box that runs any raw `https://` script.
+* **Game tabs** — each game tab appears only in the game it is built for and is
+  hidden everywhere else: TFS (the TFS game: `ReplicatedStorage.TFS`,
+  `Workspace.TFSLocal` / `TFSPets` or a `TFSHud` screen) and PACK (the anime
+  pack game: `Workspace.Game.Packs` or `Remotes.Packs` + `Workspace.Plots`).
+  On first open the tab downloads its hub script from this repo and mounts it
+  inside the same window — no second window. If download or compile fails the
+  tab shows the error and retries on the next tap; the scanner's tables sit
+  untouched while a game tab is open. Adding another game = one entry in the
+  tab table (label, file, host key, detect).
 
 * **Remotes** — walks the whole DataModel and sweeps `getinstances()` in memory,
   listing every RemoteEvent, RemoteFunction, UnreliableRemoteEvent, BindableEvent
@@ -219,9 +221,9 @@ Run it from an executor:
   is new; tap again to stop and see how many it found.
 * **Diff** — a new scan is compared with the saved scan on disk: remotes that
   appeared, vanished and listener-count changes become the copyable DIFF section.
-* **Mobile** — the window scales to the viewport, touch-drag on the top bar, 34px
-  buttons, and a VPZ bubble brings the window back after minimize (× closes,
-  RightControl toggles).
+* **Mobile** — the window scales to the viewport, touch-drag on the top bar,
+  big buttons, and a rounded VPZ HUB pill bubble brings the window back after
+  minimize (× closes, RightControl toggles).
 
 Console: `_G.VPZ.show() / hide() / toggle() / rescan() / copy() / report()`.
 
@@ -231,14 +233,12 @@ Console: `_G.VPZ.show() / hide() / toggle() / rescan() / copy() / report()`.
 `TFSHub.lua` is a self-contained, mobile-friendly hub built from the
 VPZ BYPASS scan of the TFS game (Trade, TradeEvent, Shop, Purchase, Gift,
 ThrowGift, CommunityGift, Admin, Cook, CookEvent, CookMove, CarryPlace,
-Climb, Debug, Feedback, GetData + TFSHud / TFSOverlay). Run it on its own:
+Climb, Debug, Feedback, GetData + TFSHud / TFSOverlay). It runs as the TFS
+game tab of `ScriptHub.lua` (loaded automatically, `getgenv().TFS_HOST`),
+and on its own:
 
 `loadstring(game:HttpGet("https://raw.githubusercontent.com/kendrickfesser-eng/PackSteal-AI-Engine/main/TFSHub.lua"))()`
 
-It also runs hosted: `ScriptHub.lua`'s TFS tab loads this file and sets
-`getgenv().TFS_HOST = { slot, root, mounted }`; when that exists the hub
-mounts into the slot (420×399 under the scanner's top bar, its own sub-tab row
-instead of a top bar) and skips its ScreenGui, bubble and RightControl.
 * **LOAD sub-tab** — loads the scripts we built (TFS HUB, VPZ HUB, ANIME PACK
   HUB, MOVEMENT SCANNER, OVERFLOW.CX) or any raw script URL in one tap.
 
@@ -265,7 +265,51 @@ instead of a top bar) and skips its ScreenGui, bubble and RightControl.
   player health / WalkSpeed / JumpPower / attributes; GET DATA invokes the
   GetData remote and shows + copies the reply.
 * **Mobile** — window scales to the viewport, touch-drag on the top bar,
-  34px buttons, a TFS bubble brings the window back after minimize (× closes,
+  big buttons, a TFS bubble brings the window back after minimize (× closes,
   RightControl toggles).
 
 Console: `_G.TFS.show() / hide() / toggle() / rescan() / report() / destroy()`.
+
+
+## PACK HUB — anime pack game tab (executor script)
+
+`PackHub.lua` is the PACK game tab of `ScriptHub.lua` (shown only in the
+anime pack game — `Workspace.Game.Packs` or `Remotes.Packs` + `Workspace.Plots`)
+and runs on its own too:
+
+`loadstring(game:HttpGet("https://raw.githubusercontent.com/kendrickfesser-eng/PackSteal-AI-Engine/main/PackHub.lua"))()`
+
+Built from the scan + PackAI engine knowledge: `Workspace.Game.Packs.Stage1..10`
+(SpawnedPacks, Enemy, Hitbox), `Workspace.Plots.<n>.PlotModel` (SpawnPoint,
+PlacedPacks, Treadmil, Chest, Giftbox, HatcheryModel), `ReplicatedStorage.Remotes.*`
+(Packs.PlaceOwned / Merge / EquipBest, Trade, Daily.Claim, FreeGift.Claim,
+Offline.Claim, Index.ClaimReward, Economy.SellHeld, Treadmill.AutoTap /
+Upgrade / Boost, Rebirth.Request, Summon.Roll, …), leaderstats Cash · Speed ·
+Money/s (StringValue) and the prompts (pack / steal / open / treadmill / …).
+
+* **STEAL sub-tab** — green/gray toggle switches: Auto steal · best luck
+  (stream every zone → scan → best luck pack → travel → steal prompt → carry
+  confirm → travel home → place with `Packs.PlaceOwned { Position, PackId }`
+  or a place prompt), Auto sell (SellHeld → SellInventory fallback), Auto
+  claim (Daily, FreeGift, Offline, Index — 30s), Treadmill autotap (0.4s),
+  Equip best (Packs.EquipBest after placing), Auto rebirth (60s). Buttons:
+  STEAL BEST NOW and STOP.
+* **PACKS sub-tab** — SCAN streams all zones (`RequestStreamAroundAsync`) and
+  ranks packs by luck score (attribute → `PacksConfig` → rarity/mutations),
+  best luck marked BEST; tap a row to steal that pack once.
+* **MOVE sub-tab** — verified CFrame hops with an adaptive pace (snap-back
+  detection lowers the pace, clean hops raise it), rate budget, blocked-hop
+  sidestep then walk fallback at the game's own WalkSpeed; TEST runs the
+  snap-back speed ladder (MovementScanner verdicts OK / SNAP / PARTIAL / FAIL
+  per hop size) and sets the fastest safe step. Nothing writes WalkSpeed.
+* **REMOTES sub-tab** — every remote under ReplicatedStorage.Remotes,
+  searchable, CORE / SPAM / NO LISTENER badges, fire sheet with saved
+  arguments (`pack_hub_args.txt`), ×10 burst, hold to copy the path.
+* **UI sub-tab** — PlayerGui buttons, searchable; tap to press, hold to copy.
+* **DASH sub-tab** — live dashboard of everything it is doing (state, task,
+  target, packs, base, carry, move, snap-backs, snap test, network, claims,
+  last error), an ISSUES block that says in plain words what is wrong, and
+  COPY (also the COPY DASHBOARD REPORT card) for sending the report back.
+
+Console: `_G.PACK.show() / hide() / toggle() / steal() / scan() / report() / destroy()`
+(standalone run only; the hosted tab is stopped with the hub).

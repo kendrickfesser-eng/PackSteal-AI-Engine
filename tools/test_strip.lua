@@ -191,6 +191,18 @@ else
 	print("FAIL TFSHub.lua: " .. tostring(tfErr))
 end
 
+local pk = io.open("PackHub.lua", "r")
+assert(pk, "missing PackHub.lua")
+local pkSrc = pk:read("*a")
+pk:close()
+local pkChunk, pkErr = loadstring(pkSrc, "PackHub.lua")
+if pkChunk then
+	print("OK   PackHub.lua (parses raw)")
+else
+	failures = failures + 1
+	print("FAIL PackHub.lua: " .. tostring(pkErr))
+end
+
 if failures > 0 then
 	print("\n" .. failures .. " failure(s)")
 	os.exit(1)

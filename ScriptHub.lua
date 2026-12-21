@@ -2220,9 +2220,14 @@ local function destroyHub()
 		spy.restore = nil
 		spy.active = false
 	end
-	if ui.tfsHost then
-		if type(ui.tfsHost.stop) == "function" then pcall(ui.tfsHost.stop) end
-		if GENV.TFS_HOST == ui.tfsHost then GENV.TFS_HOST = nil end
+	if ui.gameState then
+		for key, st in pairs(ui.gameState) do
+			if st.host then
+				if type(st.host.stop) == "function" then pcall(st.host.stop) end
+				local def = ui.gameTabs and ui.gameTabs[key]
+				if def and GENV[def.hostKey] == st.host then GENV[def.hostKey] = nil end
+			end
+		end
 	end
 	for _, conn in ipairs(connections) do
 		pcall(function() conn:Disconnect() end)
@@ -3899,54 +3904,94 @@ local function runColdScan(scan, log)
 	if ui.tab == "send" then renderSend() end
 end
 
--- ---- TFS tab (TFSHub.lua mounts into this slot on first open) ---------------
-ui.tfsUrl = "https://raw.githubusercontent.com/kendrickfesser-eng/PackSteal-AI-Engine/main/TFSHub.lua"
+-- ---- game tabs (TFSHub.lua / PackHub.lua mount into their slot on first open) ----
+local GAME_TAB_BASE = "https://raw.githubusercontent.com/kendrickfesser-eng/PackSteal-AI-Engine/main/"
 
-ui.fetchTfs = function()
-	local ok, body = pcall(function() return game:HttpGet(ui.tfsUrl, true) end)
+ui.gameTabDefs = {
+	{
+		key = "tfs", label = "TFS", file = "TFSHub.lua", hostKey = "TFS_HOST",
+		detect = function()
+			local ok, found = pcall(function()
+				local rs = service("ReplicatedStorage")
+				if rs and rs:FindFirstChild("TFS") then return true end
+				local ws = workspace
+				if ws and (ws:FindFirstChild("TFSLocal") or ws:FindFirstChild("TFSPets")) then return true end
+				local pg = LP and LP:FindFirstChild("PlayerGui")
+				if pg and pg:FindFirstChild("TFSHud") then return true end
+				return false
+			end)
+			return ok and found == true
+		end,
+	},
+	{
+		key = "pack", label = "PACK", file = "PackHub.lua", hostKey = "PACK_HOST",
+		detect = function()
+			local ok, found = pcall(function()
+				local ws = workspace
+				local g = ws and ws:FindFirstChild("Game")
+				if g and g:FindFirstChild("Packs") then return true end
+				local rs = service("ReplicatedStorage")
+				local rem = rs and rs:FindFirstChild("Remotes")
+				local packs = rem and rem:FindFirstChild("Packs")
+				if packs and ws and ws:FindFirstChild("Plots") then return true end
+				return false
+			end)
+			return ok and found == true
+		end,
+	},
+}
+ui.gameTabs = {}
+for _, def in ipairs(ui.gameTabDefs) do ui.gameTabs[def.key] = def end
+
+ui.fetchGameSrc = function(file)
+	local url = GAME_TAB_BASE .. tostring(file)
+	local ok, body = pcall(function() return game:HttpGet(url, true) end)
 	if ok and type(body) == "string" and #body > 0 then return body end
 	if type(request) == "function" then
-		local okR, res = pcall(request, { Url = ui.tfsUrl, Method = "GET" })
+		local okR, res = pcall(request, { Url = url, Method = "GET" })
 		if okR and type(res) == "table" and type(res.Body) == "string" and #res.Body > 0 then return res.Body end
 	end
 	if syn and syn.request then
-		local okS, res = pcall(syn.request, { Url = ui.tfsUrl, Method = "GET" })
+		local okS, res = pcall(syn.request, { Url = url, Method = "GET" })
 		if okS and type(res) == "table" and type(res.Body) == "string" and #res.Body > 0 then return res.Body end
 	end
 	return nil
 end
 
-ui.loadTfs = function()
-	if ui.tfsMounted or ui.tfsLoading or not ui.tfsHost then return end
-	ui.tfsLoading = true
-	if ui.tfsNote then
-		ui.tfsNote.Visible = true
-		ui.tfsNote.Text = "loading TFS hub…"
-		ui.tfsNote.TextColor3 = COLOR.muted
+ui.openGameTab = function(key)
+	local def = ui.gameTabs[key]
+	local st = ui.gameState and ui.gameState[key]
+	if not def or not st then return end
+	if st.loaded or st.loading then return end
+	st.loading = true
+	if st.note then
+		st.note.Visible = true
+		st.note.Text = "loading " .. def.label .. " hub…"
+		st.note.TextColor3 = COLOR.muted
 	end
-	GENV.TFS_HOST = ui.tfsHost
+	GENV[def.hostKey] = st.host
 	local ok, err = pcall(function()
-		local src = ui.fetchTfs()
+		local src = ui.fetchGameSrc(def.file)
 		if type(src) ~= "string" or #src == 0 then error("download failed") end
-		local fn, compileErr = loadstring(src, "TFSHub.lua")
+		local fn, compileErr = loadstring(src, def.file)
 		if not fn then error("compile error: " .. tostring(compileErr)) end
 		fn()
 	end)
-	ui.tfsLoading = false
+	st.loading = false
 	if not ok then
-		if GENV.TFS_HOST == ui.tfsHost then GENV.TFS_HOST = nil end
-		if ui.tfsNote then
-			ui.tfsNote.Visible = true
-			ui.tfsNote.Text = "TFS hub could not load — " .. tostring(err) .. " — tap TFS to retry"
-			ui.tfsNote.TextColor3 = COLOR.amber
+		if GENV[def.hostKey] == st.host then GENV[def.hostKey] = nil end
+		if st.note then
+			st.note.Visible = true
+			st.note.Text = def.label .. " hub could not load — " .. tostring(err) .. " — tap " .. def.label .. " to retry"
+			st.note.TextColor3 = COLOR.amber
 		end
-		log("TFS tab failed · " .. tostring(err), "red")
+		log("[" .. def.label .. "] tab failed · " .. tostring(err), "red")
 		return
 	end
-	if ui.tfsNote and not ui.tfsMounted then
-		ui.tfsNote.Visible = true
-		ui.tfsNote.Text = "TFS hub loaded no view — tap TFS to retry"
-		ui.tfsNote.TextColor3 = COLOR.amber
+	if st.note and not st.loaded then
+		st.note.Visible = true
+		st.note.Text = def.label .. " hub loaded no view — tap " .. def.label .. " to retry"
+		st.note.TextColor3 = COLOR.amber
 	end
 end
 
@@ -3954,31 +3999,41 @@ setTab = function(tab)
 	ui.tab = tab
 	local isSend = tab == "send"
 	local isBypass = tab == "bypass"
-	local isTfs = tab == "tfs"
+	local gameState = ui.gameState and ui.gameState[tab]
+	local isGame = gameState ~= nil
+	local isScanner = (not isSend) and (not isBypass) and (not isGame)
 	for key, wrap in pairs(ui.tabs or {}) do
 		local on = key == tab
 		wrap.btn.BackgroundTransparency = on and 0 or 1
+		wrap.btn.BackgroundColor3 = COLOR.raised
 		wrap.btn.TextColor3 = on and COLOR.cyan or COLOR.muted
 	end
 	if ui.sheet and ui.sheet.Visible then closeSheet() end
-	if ui.chipRow then ui.chipRow.Visible = (not isSend) and (not isBypass) and (not isTfs) end
-	if ui.rescanBtn then ui.rescanBtn.Visible = (not isSend) and (not isBypass) and (not isTfs) end
-	if ui.stats then ui.stats.Visible = (not isSend) and (not isBypass) and (not isTfs) end
-	if ui.listView then ui.listView.Visible = (not isSend) and (not isBypass) and (not isTfs) end
-	if ui.emptyLabel and (isSend or isBypass or isTfs) then ui.emptyLabel.Visible = false end
-	if ui.consoleFrame then ui.consoleFrame.Visible = not isTfs end
+	if ui.chipRow then ui.chipRow.Visible = isScanner end
+	if ui.rescanBtn then ui.rescanBtn.Visible = isScanner end
+	if ui.stats then ui.stats.Visible = isScanner end
+	if ui.listView then ui.listView.Visible = isScanner end
+	if ui.emptyLabel and not isScanner then ui.emptyLabel.Visible = false end
+	if ui.consoleFrame then ui.consoleFrame.Visible = not isGame end
 	if ui.sendView then ui.sendView.Visible = isSend end
 	if ui.bypassView then ui.bypassView.Visible = isBypass end
-	if ui.tfsSlot then ui.tfsSlot.Visible = isTfs end
-	if isTfs then
-		if ui.tfsView and ui.tfsView.Parent ~= nil then
-			ui.tfsSlot.Visible = true
-			if ui.tfsNote then ui.tfsNote.Visible = false end
-		else
-			ui.tfsView = nil
-			ui.tfsMounted = false
-			ui.loadTfs()
+	if ui.gameState then
+		for key, st in pairs(ui.gameState) do
+			if st.slot then st.slot.Visible = (key == tab) end
 		end
+	end
+	if isGame then
+		local def = ui.gameTabs[tab]
+		local st = gameState
+		if st.view and st.view.Parent ~= nil then
+			if st.slot then st.slot.Visible = true end
+			if st.note then st.note.Visible = false end
+		else
+			st.view = nil
+			st.loaded = false
+			ui.openGameTab(tab)
+		end
+		if def then setStatus(tostring(def.label), "accent") end
 		return
 	end
 	if isSend then
@@ -4103,16 +4158,26 @@ local function buildUI()
 	local bubble = new("TextButton", {
 		Parent = gui, Name = "VPZBubble",
 		AnchorPoint = Vector2.new(0, 0.5),
-		Position = UDim2.new(0, 8, 0.5, 0),
-		Size = UDim2.fromOffset(52, 52),
+		Position = UDim2.new(0, 10, 0.5, 0),
+		Size = UDim2.fromOffset(106, 38),
 		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
 		BackgroundColor3 = COLOR.panel,
-		Font = Enum.Font.Code, TextSize = 14, Text = "VPZ",
-		TextColor3 = COLOR.accent,
-		Visible = false,
+		Text = "", Visible = false,
 	})
-	corner(bubble, 14)
+	corner(bubble, 19)
 	stroke(bubble, COLOR.accent, 1)
+	local bDot = new("Frame", {
+		Parent = bubble, BackgroundTransparency = 0, BorderSizePixel = 0,
+		Position = UDim2.fromOffset(12, 15), Size = UDim2.fromOffset(8, 8),
+		BackgroundColor3 = COLOR.cyan,
+	})
+	corner(bDot, 4)
+	new("TextLabel", {
+		Parent = bubble, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(26, 11), Size = UDim2.fromOffset(72, 16),
+		Font = Enum.Font.GothamBold, TextSize = 11, Text = "VPZ HUB",
+		TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.text,
+	})
 	bubble.Activated:Connect(function() setWindowVisible(true) end)
 	ui.bubble = bubble
 
@@ -4148,51 +4213,84 @@ local function buildUI()
 		dragOrigin = root.Position
 	end)
 
-	local brand = new("TextLabel", {
-		Parent = topbar, BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(10, 7),
-		Size = UDim2.fromOffset(42, 24),
-		Font = Enum.Font.Code, TextSize = 16, Text = "VPZ",
-		TextXAlignment = Enum.TextXAlignment.Left,
-		TextColor3 = COLOR.accent,
+	-- logo tile + tab row (tabs laid out automatically) ---------------------
+	local tile = new("Frame", {
+		Parent = topbar, Position = UDim2.fromOffset(10, 7),
+		Size = UDim2.fromOffset(26, 26), BackgroundTransparency = 0, BorderSizePixel = 0,
+		BackgroundColor3 = COLOR.cyan,
 	})
-	local brandTag = new("TextLabel", {
-		Parent = topbar, BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(48, 13),
-		Size = UDim2.fromOffset(22, 16),
-		Font = Enum.Font.Code, TextSize = 9, Text = "HUB",
-		TextXAlignment = Enum.TextXAlignment.Left,
-		TextColor3 = COLOR.dim,
+	corner(tile, 8)
+	local tileGrad = new("UIGradient")
+	tileGrad.Color = ColorSequence.new(COLOR.cyan, COLOR.accent)
+	tileGrad.Parent = tile
+	new("TextLabel", {
+		Parent = tile, BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(22, 22),
+		Font = Enum.Font.GothamBold, TextSize = 13, Text = "V",
+		TextColor3 = COLOR.bg, TextXAlignment = Enum.TextXAlignment.Center,
 	})
 
 	ui.tabs = {}
+	local tabRow = new("Frame", {
+		Parent = topbar, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(40, 7),
+		Size = UDim2.fromOffset(240, 26),
+	})
+	local tabLayout = new("UIListLayout", { Parent = tabRow })
+	tabLayout.FillDirection = Enum.FillDirection.Horizontal
+	tabLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	tabLayout.Padding = UDim.new(0, 4)
+	tabLayout.VerticalAlignment = Enum.VerticalAlignment.Center
 	local tabDefs = {
-		{ key = "scanner", label = "SCANNER", x = 72, w = 58 },
-		{ key = "bypass", label = "BYPASS", x = 132, w = 52 },
-		{ key = "send", label = "SEND", x = 186, w = 36 },
-		{ key = "tfs", label = "TFS", x = 224, w = 32 },
+		{ key = "scanner", label = "SCANNER", w = 56 },
+		{ key = "bypass", label = "BYPASS", w = 50 },
+		{ key = "send", label = "SEND", w = 34 },
 	}
-	for _, def in ipairs(tabDefs) do
+	for i, def in ipairs(tabDefs) do
 		local key = def.key
 		local btn = new("TextButton", {
-			Parent = topbar,
-			Position = UDim2.fromOffset(def.x, 7),
-			Size = UDim2.fromOffset(def.w, 26),
+			Parent = tabRow, LayoutOrder = i,
+			Size = UDim2.fromOffset(def.w, 24),
 			BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false,
 			BackgroundColor3 = COLOR.raised,
 			Font = Enum.Font.GothamSemibold, TextSize = 9,
 			Text = def.label, TextColor3 = COLOR.muted,
 		})
-		corner(btn, 6)
+		corner(btn, 7)
 		btn.Activated:Connect(function() setTab(key) end)
 		ui.tabs[key] = { btn = btn }
+	end
+
+	-- game tabs: shown only in the game they are built for ---------------------
+	ui.gameTabWanted = {}
+	local gameOrder = 10
+	for _, def in ipairs(ui.gameTabDefs) do
+		local wanted = false
+		pcall(function() wanted = def.detect and def.detect() == true end)
+		if wanted then
+			gameOrder = gameOrder + 1
+			local key = def.key
+			local btn = new("TextButton", {
+				Parent = tabRow, LayoutOrder = gameOrder,
+				Size = UDim2.fromOffset(#def.label <= 3 and 26 or 34, 24),
+				BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false,
+				BackgroundColor3 = COLOR.raised,
+				Font = Enum.Font.GothamBold, TextSize = 9,
+				Text = def.label, TextColor3 = COLOR.accent,
+			})
+			corner(btn, 7)
+			btn.Activated:Connect(function() setTab(key) end)
+			ui.tabs[key] = { btn = btn }
+			ui.gameTabWanted[#ui.gameTabWanted + 1] = key
+		end
 	end
 
 	local statusPill = new("TextLabel", {
 		Parent = topbar,
 		AnchorPoint = Vector2.new(1, 0.5),
-		Position = UDim2.new(1, -84, 0.5, 0),
-		Size = UDim2.fromOffset(56, 20),
+		Position = UDim2.new(1, -70, 0.5, 0),
+		Size = UDim2.fromOffset(58, 20),
 		BackgroundTransparency = 0, BorderSizePixel = 0,
 		BackgroundColor3 = COLOR.surface,
 		Font = Enum.Font.Code, TextSize = 9, Text = "IDLE",
@@ -4207,7 +4305,7 @@ local function buildUI()
 			Parent = topbar,
 			AnchorPoint = Vector2.new(1, 0.5),
 			Position = UDim2.new(1, offsetX, 0.5, 0),
-			Size = UDim2.fromOffset(34, 34),
+			Size = UDim2.fromOffset(30, 30),
 			BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false,
 			Font = Enum.Font.Gotham, TextSize = 18, Text = glyph,
 			TextColor3 = COLOR.muted,
@@ -4224,15 +4322,23 @@ local function buildUI()
 		return btn
 	end
 
-	topButton("–", -42, function() setWindowVisible(false) end)
-	topButton("×", -6, function() destroyHub() end)
+	topButton("–", -36, function() setWindowVisible(false) end)
+	topButton("×", -4, function() destroyHub() end)
 
 	local topLine = new("Frame", {
 		Parent = root, BackgroundTransparency = 0, BorderSizePixel = 0,
-		Position = UDim2.new(0, 0, 0, TOP_H),
-		Size = UDim2.new(1, 0, 0, 1),
+		Position = UDim2.new(0, 10, 0, TOP_H),
+		Size = UDim2.new(1, -20, 0, 1),
 		BackgroundColor3 = COLOR.line,
 	})
+	local lineGrad = new("UIGradient")
+	lineGrad.Color = ColorSequence.new(COLOR.cyan, COLOR.accent)
+	lineGrad.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.2),
+		NumberSequenceKeypoint.new(0.5, 1),
+		NumberSequenceKeypoint.new(1, 0.2),
+	})
+	lineGrad.Parent = topLine
 
 	-- tabs (one tab: the scanner) ---------------------------------------------
 	local chipRow = new("Frame", {
@@ -4774,33 +4880,39 @@ local function buildUI()
 		TextColor3 = COLOR.dim,
 	})
 
-	-- TFS tab slot: TFSHub.lua mounts its views here on the first TFS open ------
-	local tfsSlot = new("Frame", {
-		Parent = root, Name = "TfsSlot", Visible = false,
-		Position = UDim2.fromOffset(0, TOP_H + 1),
-		Size = UDim2.fromOffset(BASE_W, BASE_H - TOP_H - 1),
-		BackgroundTransparency = 1, BorderSizePixel = 0,
-		ClipsDescendants = true,
-	})
-	ui.tfsSlot = tfsSlot
-	ui.tfsNote = new("TextLabel", {
-		Parent = tfsSlot, BackgroundTransparency = 1, Visible = false,
-		Position = UDim2.fromOffset(20, 140),
-		Size = UDim2.fromOffset(BASE_W - 40, 70),
-		Font = Enum.Font.Gotham, TextSize = 13, TextWrapped = true,
-		Text = "", TextXAlignment = Enum.TextXAlignment.Center,
-		TextColor3 = COLOR.muted,
-	})
-	ui.tfsHost = {
-		slot = tfsSlot,
-		root = root,
-		mounted = function(container)
-			ui.tfsView = container
-			ui.tfsMounted = true
-			ui.tfsLoading = false
-			if ui.tfsNote then ui.tfsNote.Visible = false end
-		end,
-	}
+	-- game tab slots: TFS / PACK hubs mount here on first open -------------------
+	ui.gameState = {}
+	for _, key in ipairs(ui.gameTabWanted or {}) do
+		local def = ui.gameTabs[key]
+		local slot = new("Frame", {
+			Parent = root, Name = def.label .. "Slot", Visible = false,
+			Position = UDim2.fromOffset(0, TOP_H + 1),
+			Size = UDim2.fromOffset(BASE_W, BASE_H - TOP_H - 1),
+			BackgroundTransparency = 1, BorderSizePixel = 0,
+			ClipsDescendants = true,
+		})
+		local note = new("TextLabel", {
+			Parent = slot, BackgroundTransparency = 1, Visible = false,
+			Position = UDim2.fromOffset(20, 140),
+			Size = UDim2.fromOffset(BASE_W - 40, 70),
+			Font = Enum.Font.Gotham, TextSize = 13, TextWrapped = true,
+			Text = "", TextXAlignment = Enum.TextXAlignment.Center,
+			TextColor3 = COLOR.muted,
+		})
+		local st = { loaded = false, loading = false, view = nil, slot = slot, note = note }
+		st.host = {
+			slot = slot,
+			root = root,
+			mounted = function(container)
+				st.view = container
+				st.loaded = true
+				st.loading = false
+				if st.note then st.note.Visible = false end
+				slot.Visible = ui.tab == key
+			end,
+		}
+		ui.gameState[key] = st
+	end
 
 	setTab("scanner")
 	refreshSpyButton()
