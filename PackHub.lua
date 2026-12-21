@@ -3243,11 +3243,13 @@ local function startAmbient()
 			end
 			if state.rebirthOn and now >= state.nextRebirthAt then
 				state.nextRebirthAt = now + 60
-				local okR, whyR = rebirthNow()
-				log(("rebirth: %s"):format(tostring(whyR)), okR and "green" or "amber")
+				task.spawn(function()
+					local okR, whyR = rebirthNow()
+					log(("rebirth: %s"):format(tostring(whyR)), okR and "green" or "amber")
+				end)
 			end
 			if state.stealOn and not state.busy then
-				runStealCycle()
+				task.spawn(runStealCycle)
 			end
 			if ui.tab == "dash" and now >= (ui.dashNext or 0) then
 				ui.dashNext = now + 0.5
