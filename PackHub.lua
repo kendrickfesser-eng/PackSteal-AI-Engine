@@ -959,10 +959,13 @@ local state = {
 	invText = "not scanned yet",
 	autoTrain = true,
 	trainCooldownUntil = 0,
-	glideSpeed = 85,
+	glideSpeed = 65,
+	glidePause = 0.08,
+	snapBacks = 0,
 	turboOn = false,
-	turboSpeed = 240,
-	turboStep = 12,
+	turboSpeed = 150,
+	turboWalk = 60,
+	turboStep = 8,
 	turboSaved = nil,
 	turboMode = nil,
 	turboLive = false,
@@ -1267,8 +1270,7 @@ local function travelTo(target, opts)
 				end)
 				if state.turboOn and unit.Magnitude > 0.05 then
 					pcall(function() hrp.AssemblyLinearVelocity = unit * glideSpeed end)
-				end
-				if tw then
+				end				if tw then
 					local okStart = pcall(function() tw:Play() end)
 					if okStart then
 						local segStart = os.clock()
@@ -1293,6 +1295,19 @@ local function travelTo(target, opts)
 						end
 						move.hops = move.hops + 1
 						move.clean = move.clean + 1
+						if state.turboOn then
+							-- small stop: zero velocity for a moment so per-window distance checks reset
+							local pause = tonumber(state.glidePause) or 0.06
+							if pause > 0 then
+								pcall(function()
+									local h2 = getHum()
+									local r2 = getHRP()
+									if h2 then h2:Move(Vector3.zero, false) end
+									if r2 then r2.AssemblyLinearVelocity = Vector3.zero end
+								end)
+								task.wait(pause)
+							end
+						end
 					end
 				else
 					pcall(function() hrp.CFrame = cf end)
@@ -1318,6 +1333,26 @@ local function travelTo(target, opts)
 		end
 	end
 	stopMove()
+	-- snap-back check: if the server pulled us back, learn the sweet-spot speed and slow down
+	if not aborted() and not (stopWhen and stopWhen()) then
+		local pBefore = getHRP() and getHRP().Position or nil
+		task.wait(0.35)
+		local pAfter = getHRP() and getHRP().Position or nil
+		if pBefore and pAfter then
+			local pulled = (pAfter - pBefore).Magnitude
+			if pulled > 6 and (pAfter - target).Magnitude > 5 then
+				state.snapBacks = (state.snapBacks or 0) + 1
+				state.glideSpeed = math.max(30, math.floor((tonumber(state.glideSpeed) or 85) * 0.8))
+				state.turboSpeed = math.max(60, math.floor((tonumber(state.turboSpeed) or 240) * 0.8))
+				state.glidePause = math.min(0.25, (tonumber(state.glidePause) or 0.06) + 0.03)
+				log(("anti-cheat · snap-back %s studs → glide %d · pause %.2fs"):format(
+					fmt(pulled), state.turboSpeed, state.glidePause), "amber")
+			elseif state.turboOn then
+				-- no snap-back: edge the sweet spot up a little
+				state.turboSpeed = math.min(360, (tonumber(state.turboSpeed) or 240) + 6)
+			end
+		end
+	end
 	move.lastStatus = "glided"
 	return true, "glided"
 end
@@ -1923,7 +1958,7 @@ PACKX.turbo = function(on)
 			pcall(function() ws = tonumber(h and h.WalkSpeed) or 16 end)
 			state.turboSaved = ws
 		end
-		local want = tonumber(state.turboSpeed) or 240
+		local want = tonumber(state.turboWalk) or 60
 		local done = false
 		local shp = getFn("sethiddenproperty")
 		if shp and h then
@@ -4223,7 +4258,7 @@ local stealDefs = {
 	},
 	{
 		key = "turbo", title = "Turbo speed bypass",
-		sub = "sethiddenproperty WalkSpeed + micro-step glide with a matched velocity (glide 85 → 240, restores when off)",
+		sub = "sethiddenproperty WalkSpeed 60 + stop-go micro-steps · learns the sweet spot from snap-backs (slows down, edges back up)",
 		get = function() return state.turboOn == true end,
 		set = function(v)
 			state.turboOn = v
@@ -6289,7 +6324,7 @@ local function startAmbient()
 				if h then
 					local cur = nil
 					pcall(function() cur = tonumber(h.WalkSpeed) end)
-					local want = tonumber(state.turboSpeed) or 240
+					local want = tonumber(state.turboWalk) or 60
 					if cur and math.abs(cur - want) > 0.5 then
 						local shp = getFn("sethiddenproperty")
 						local done = false
