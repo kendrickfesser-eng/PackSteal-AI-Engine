@@ -907,6 +907,8 @@ end
 local refreshDash, refreshStealRows, refreshPackList, refreshMoveRows
 local refreshRoute, refreshAmbient
 local pressButton
+local guiRoot
+local recordHistory
 
 local function putError(text)
 	state.lastError = tostring(text or "")
@@ -1704,7 +1706,7 @@ local function loadFlags()
 	end
 end
 
-local function recordHistory(entry, ok, why, ms)
+recordHistory = function(entry, ok, why, ms)
 	local h = state.history
 	h[#h + 1] = {
 		t = os.date("%H:%M:%S"),
@@ -2347,7 +2349,7 @@ local function buttonText(btn)
 	return table.concat(parts, " ")
 end
 
-local function guiRoot()
+guiRoot = function()
 	if not LP then return nil end
 	local ok, pg = pcall(function() return LP:FindFirstChild("PlayerGui") end)
 	if ok and pg then return pg end
