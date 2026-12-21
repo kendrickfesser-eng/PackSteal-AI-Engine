@@ -3190,12 +3190,32 @@ INVX.scanInventoryAll = function(maxDetail)
 	for _, it in ipairs(all) do
 		it.smart = INVX.smartScore(it)
 	end
+	local catOrder = { UNITS = 1, ITEMS = 2, GEARS = 3, AURAS = 4, PACKS = 5, MOUNTS = 6, INV = 9 }
+	local function catRank(cat)
+		local c = tostring(cat or ""):upper()
+		local n = catOrder[c]
+		if n then return n end
+		if c:find("UNIT", 1, true) then return 1 end
+		if c:find("ITEM", 1, true) then return 2 end
+		if c:find("GEAR", 1, true) then return 3 end
+		if c:find("AURA", 1, true) then return 4 end
+		if c:find("PACK", 1, true) then return 5 end
+		if c:find("MOUNT", 1, true) then return 6 end
+		return 8
+	end
 	table.sort(all, function(a, b)
 		if a.smart ~= b.smart then return a.smart > b.smart end
 		if a.score ~= b.score then return a.score > b.score end
 		return tostring(a.key) < tostring(b.key)
 	end)
 	for i, it in ipairs(all) do it.order = i end
+	table.sort(all, function(a, b)
+		local ca, cb = catRank(a.cat), catRank(b.cat)
+		if ca ~= cb then return ca < cb end
+		if a.smart ~= b.smart then return a.smart > b.smart end
+		if a.score ~= b.score then return a.score > b.score end
+		return tostring(a.key) < tostring(b.key)
+	end)
 	state.invAll = all
 	state.invAllAt = os.clock()
 	state.invCount = #all
@@ -5216,9 +5236,10 @@ local function addInvTile(it, order, list, rankNo)
 
 	new("TextLabel", {
 		Parent = card, BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(10, 6), Size = UDim2.fromOffset(30, 12),
-		Font = Enum.Font.Code, TextSize = 8, Text = "#" .. tostring(rankNo or order),
-		TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.dim,
+		Position = UDim2.fromOffset(10, 6), Size = UDim2.fromOffset(160, 12),
+		Font = Enum.Font.Code, TextSize = 8,
+		Text = ("#%s · %s"):format(tostring(rankNo or order), string.upper(tostring(it.cat or "?"))),
+		TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.cyan,
 	})
 	local icon = new("ImageLabel", {
 		Parent = card, Position = UDim2.fromOffset(10, 24), Size = UDim2.fromOffset(42, 42),
@@ -5355,29 +5376,49 @@ refreshInv = function()
 	local list = state.invAll or {}
 	local best = list[1]
 	if ui.invDesc then
-		ui.invDesc.Text = ("%s · best %s"):format(
-			tostring(state.invText or "-"),
-			best and clip(tostring(best.name) .. " [" .. tostring(best.cat or "?") .. "]", 20) or "-")
+		if best then
+			ui.invDesc.Text = ("%s · best %s"):format(
+				clip(tostring(state.invText or "-"), 20),
+				clip(tostring(best.name), 16))
+		else
+			ui.invDesc.Text = ("%s · units → items → gears → auras → packs"):format(clip(tostring(state.invText or "-"), 16))
+		end
 	end
 	for _, child in ipairs(ui.invGrid:GetChildren()) do
 		if child.Name == "InvCard" then child:Destroy() end
 	end
 	local shown = 0
+	local lastCat = nil
 	for i, it in ipairs(list) do
 		if i > 96 then break end
-		if addInvTile(it, i, ui.invGrid, i) then shown = shown + 1 end
+		if addInvTile(it, i, ui.invGrid, tonumber(it.order) or i) then shown = shown + 1 end
 	end
-	ui.invEmpty.Visible = shown == 0
+	ui.invEmpty.Visible = false
 	if shown == 0 then
-		local why = tostring(state.invText or "")
-		if why == "inventory not found" then
-			ui.invEmpty.Text = "No inventory in this game yet — the hub keeps looking and opens it as soon as it appears."
-		elseif why == "inventory closed" then
-			ui.invEmpty.Text = "The inventory button was not found in the game UI — open the inventory once; every scan after that opens it by itself."
-		elseif why == "inventory empty" then
-			ui.invEmpty.Text = "The inventory is open but empty — packs, units, gears, items and auras appear here as soon as you get one."
-		else
-			ui.invEmpty.Text = "Opening the game inventory by itself — every unit, gear, item, aura and pack lands here with its real stats."
+		local order = { "UNITS", "ITEMS", "GEARS", "AURAS", "PACKS", "MOUNTS" }
+		for i, name in ipairs(order) do
+			local card = new("Frame", {
+				Parent = ui.invGrid, Name = "InvCard", LayoutOrder = i,
+				Size = UDim2.fromOffset(CARD_W, 42),
+				BackgroundTransparency = 0, BorderSizePixel = 0,
+				BackgroundColor3 = COLOR.surface,
+			})
+			corner(card, 10)
+			stroke(card, COLOR.line, 1)
+			new("TextLabel", {
+				Parent = card, BackgroundTransparency = 1,
+				Position = UDim2.fromOffset(12, 6), Size = UDim2.fromOffset(140, 14),
+				Font = Enum.Font.GothamBold, TextSize = 10, Text = name,
+				TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.text,
+			})
+			new("TextLabel", {
+				Parent = card, BackgroundTransparency = 1,
+				Position = UDim2.fromOffset(12, 22), Size = UDim2.fromOffset(CARD_W - 24, 11),
+				Font = Enum.Font.Code, TextSize = 8,
+				Text = "waiting · the hub opens the game inventory by itself and fills this list",
+				TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+				TextColor3 = COLOR.muted,
+			})
 		end
 	end
 	if ui.updateInvCanvas then task.defer(ui.updateInvCanvas) end
@@ -5385,7 +5426,13 @@ end
 
 INVX.refreshRank = function()
 	if not ui.rankList or not ui.rankRows then return end
-	local list = state.invAll or {}
+	local list = {}
+	for _, it in ipairs(state.invAll or {}) do list[#list + 1] = it end
+	table.sort(list, function(a, b)
+		local sa, sb = tonumber(a.smart) or 0, tonumber(b.smart) or 0
+		if sa ~= sb then return sa > sb end
+		return tostring(a.key) < tostring(b.key)
+	end)
 	local rows = ui.rankRows
 	local bestBy = {}
 	local top = nil
