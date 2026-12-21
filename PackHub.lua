@@ -2255,10 +2255,11 @@ stripTags = function(text)
 	return s
 end
 
-local INVENTORY_TAB_WORDS = { "items", "gears", "mounts", "units", "packs", "auras" }
+local INVX = {}
 
-local function findCategoryTabs()
+INVX.findCategoryTabs = function()
 	local tabs = {}
+	local words = { "items", "gears", "mounts", "units", "packs", "auras" }
 	local pg = guiRoot()
 	if not pg then return tabs end
 	pcall(function()
@@ -2274,7 +2275,7 @@ local function findCategoryTabs()
 					local own = d.Text
 					if type(own) == "string" then hay = hay .. " " .. own:lower() end
 				end)
-				for _, word in ipairs(INVENTORY_TAB_WORDS) do
+				for _, word in ipairs(words) do
 					if not seen[word] and hay:find(word, 1, true) then
 						seen[word] = true
 						tabs[#tabs + 1] = { word = word:upper(), btn = d }
@@ -2287,7 +2288,7 @@ local function findCategoryTabs()
 	return tabs
 end
 
-local function itemImageOf(btn)
+INVX.itemImageOf = function(btn)
 	local img = nil
 	local function readImg(d)
 		if img then return end
@@ -2333,7 +2334,7 @@ local function itemImageOf(btn)
 	return img
 end
 
-local function countTextOf(texts)
+INVX.countTextOf = function(texts)
 	local count = ""
 	for _, raw in ipairs(texts or {}) do
 		local t = tostring(raw)
@@ -2343,14 +2344,14 @@ local function countTextOf(texts)
 	return count
 end
 
-local function scanInventoryAll()
+INVX.scanInventoryAll = function()
 	local inv = findInventoryRoot()
 	if not inv or not inventoryVisible(inv) then
 		state.invText = "inventory closed"
 		if refreshInv then refreshInv() end
 		return false, "inventory closed"
 	end
-	local tabs = findCategoryTabs()
+	local tabs = INVX.findCategoryTabs()
 	local all = {}
 	local function gather(cat)
 		local items = scanInventory()
@@ -2367,8 +2368,8 @@ local function scanInventoryAll()
 			end
 			all[#all + 1] = {
 				cat = cat, name = clip(label, 26), rawName = it.name,
-				count = countTextOf(parts), texts = parts, score = it.score, rank = it.rank,
-				img = itemImageOf(it.btn), btn = it.btn, key = it.key .. "|" .. cat,
+				count = INVX.countTextOf(parts), texts = parts, score = it.score, rank = it.rank,
+				img = INVX.itemImageOf(it.btn), btn = it.btn, key = it.key .. "|" .. cat,
 			}
 		end
 	end
@@ -2390,7 +2391,7 @@ local function scanInventoryAll()
 	return true, ("%d items"):format(#all)
 end
 
-local function equipItem(item)
+INVX.equipItem = function(item)
 	if not item or not item.btn or not item.btn.Parent then
 		state.equipText = "item gone — scan again"
 		return false, state.equipText
@@ -3623,7 +3624,7 @@ local function buildUI()
 	corner(invScanBtn, 7)
 	invScanBtn.Activated:Connect(function()
 		task.spawn(function()
-			local ok, res = scanInventoryAll()
+			local ok, res = INVX.scanInventoryAll()
 			log("inv scan · " .. tostring(res), ok and "green" or "amber")
 		end)
 	end)
@@ -4351,7 +4352,7 @@ local function addInvTile(it, order)
 				log("clipboard failed", "red")
 			end
 		else
-			local ok, msg = equipItem(it)
+			local ok, msg = INVX.equipItem(it)
 			log("equip · " .. tostring(msg), ok and "green" or "amber")
 		end
 	end)
@@ -4540,7 +4541,7 @@ local function startAmbient()
 					if inv and inventoryVisible(inv) and not ui.invScanning then
 						ui.invScanning = true
 						task.spawn(function()
-							scanInventoryAll()
+							INVX.scanInventoryAll()
 							ui.invScanning = false
 						end)
 					end
