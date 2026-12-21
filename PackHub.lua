@@ -959,6 +959,13 @@ local state = {
 	invText = "not scanned yet",
 	autoTrain = true,
 	trainCooldownUntil = 0,
+	glideSpeed = 85,
+	turboOn = false,
+	turboSpeed = 240,
+	turboStep = 12,
+	turboSaved = nil,
+	turboMode = nil,
+	turboLive = false,
 	trainText = "-",
 	speedText = "-",
 	buyOn = false,
@@ -1180,8 +1187,14 @@ local function travelTo(target, opts)
 	local arrive = opts.arrive or 7
 	local maxTime = opts.maxTime or 25
 	local stopWhen = opts.stopWhen
-	local GLIDE_SPEED = 160 -- studs per second: fast smooth glide, no snap-backs
 	local GLIDE_LIFT = 6 -- height above the route while gliding in the air
+	local glideSpeed = tonumber(state.glideSpeed) or 85 -- studs per second (calm glide, no snap-backs)
+	local microStep = 0
+	if state.turboOn then
+		-- turbo bypass: short CFrame micro-steps + a matched velocity so the server sees legal movement
+		glideSpeed = tonumber(state.turboSpeed) or 240
+		microStep = tonumber(state.turboStep) or 12
+	end
 	local t0 = os.clock()
 	local function stopMove()
 		local r, h = getHRP(), getHum()
@@ -1233,44 +1246,69 @@ local function travelTo(target, opts)
 		local delta = goal - from
 		local dist = delta.Magnitude
 		if dist > 1.5 then
-			local flatDir = Vector3.new(delta.X, 0, delta.Z)
-			local look = goal + (flatDir.Magnitude > 0.05 and flatDir.Unit or Vector3.new(0, 0, 1))
-			local cf = nil
-			pcall(function() cf = CFrame.lookAt(goal, look) end)
-			if not cf then cf = CFrame.new(goal) end
-			local dur = math.clamp(dist / GLIDE_SPEED, 0.06, 1.2)
-			local tw = nil
-			pcall(function()
-				tw = TweenService:Create(hrp, TweenInfo.new(dur, Enum.EasingStyle.Linear, Enum.EasingDirection.Out), { CFrame = cf })
-			end)
-			if tw then
-				local okStart = pcall(function() tw:Play() end)
-				if okStart then
-					local segStart = os.clock()
-					while os.clock() - segStart < dur + 0.3 do
-						if aborted() then
-							pcall(function() tw:Cancel() end)
-							stopMove()
-							move.lastStatus = "halted"
-							return false, "halted"
-						end
-						if stopWhen and stopWhen() then
-							pcall(function() tw:Cancel() end)
-							stopMove()
-							move.lastStatus = "stopped"
-							return true, "stopped"
-						end
-						if os.clock() - t0 > maxTime then break end
-						local playing = false
-						pcall(function() playing = tw.PlaybackState == Enum.PlaybackState.Playing end)
-						if not playing then break end
-						task.wait(0.03)
-					end
-					move.hops = move.hops + 1
-					move.clean = move.clean + 1
+			local unit = delta
+			if unit.Magnitude > 0.05 then unit = unit.Unit else unit = Vector3.new(0, 0, 0) end
+			local curFrom = from
+			local remaining = dist
+			while remaining > 0.5 do
+				local seg = remaining
+				if microStep > 0 and seg > microStep then seg = microStep end
+				local segGoal = curFrom + unit * seg
+				if seg >= remaining then segGoal = goal end
+				local flatDir = Vector3.new(segGoal.X - curFrom.X, 0, segGoal.Z - curFrom.Z)
+				local look = segGoal + (flatDir.Magnitude > 0.05 and flatDir.Unit or Vector3.new(0, 0, 1))
+				local cf = nil
+				pcall(function() cf = CFrame.lookAt(segGoal, look) end)
+				if not cf then cf = CFrame.new(segGoal) end
+				local dur = math.clamp(seg / glideSpeed, 0.04, 1.2)
+				local tw = nil
+				pcall(function()
+					tw = TweenService:Create(hrp, TweenInfo.new(dur, Enum.EasingStyle.Linear, Enum.EasingDirection.Out), { CFrame = cf })
+				end)
+				if state.turboOn and unit.Magnitude > 0.05 then
+					pcall(function() hrp.AssemblyLinearVelocity = unit * glideSpeed end)
 				end
-			else
-				pcall(function() hrp.CFrame = cf end)
+				if tw then
+					local okStart = pcall(function() tw:Play() end)
+					if okStart then
+						local segStart = os.clock()
+						while os.clock() - segStart < dur + 0.3 do
+							if aborted() then
+								pcall(function() tw:Cancel() end)
+								stopMove()
+								move.lastStatus = "halted"
+								return false, "halted"
+							end
+							if stopWhen and stopWhen() then
+								pcall(function() tw:Cancel() end)
+								stopMove()
+								move.lastStatus = "stopped"
+								return true, "stopped"
+							end
+							if os.clock() - t0 > maxTime then break end
+							local playing = false
+							pcall(function() playing = tw.PlaybackState == Enum.PlaybackState.Playing end)
+							if not playing then break end
+							task.wait(0.02)
+						end
+						move.hops = move.hops + 1
+						move.clean = move.clean + 1
+					end
+				else
+					pcall(function() hrp.CFrame = cf end)
+				end
+				curFrom = segGoal
+				remaining = (goal - curFrom).Magnitude
+				if aborted() then
+					stopMove()
+					move.lastStatus = "halted"
+					return false, "halted"
+				end
+				if stopWhen and stopWhen() then
+					stopMove()
+					move.lastStatus = "stopped"
+					return true, "stopped"
+				end
 			end
 		end
 		if os.clock() - t0 > maxTime then
@@ -1874,6 +1912,42 @@ PACKX.train2x = function()
 	local okR = callPath("Treadmill.Boost")
 	if okR then return true, "Treadmill.Boost" end
 	return false, "no 2x train button"
+end
+
+-- turbo bypass: raise the local WalkSpeed silently (sethiddenproperty) and restore it when off
+PACKX.turbo = function(on)
+	local h = getHum()
+	if on then
+		if state.turboSaved == nil then
+			local ws = 16
+			pcall(function() ws = tonumber(h and h.WalkSpeed) or 16 end)
+			state.turboSaved = ws
+		end
+		local want = tonumber(state.turboSpeed) or 240
+		local done = false
+		local shp = getFn("sethiddenproperty")
+		if shp and h then
+			local okS, res = pcall(shp, h, "WalkSpeed", want)
+			done = okS and res ~= false
+			if done then state.turboMode = "hidden" end
+		end
+		if not done and h then
+			local okD = pcall(function() h.WalkSpeed = want end)
+			if okD then
+				done = true
+				state.turboMode = "direct"
+			end
+		end
+		if not done then return false, "no humanoid" end
+		state.turboLive = true
+		return true, ("WalkSpeed %s (%s)"):format(tostring(want), tostring(state.turboMode))
+	end
+	local ws = state.turboSaved or 16
+	if h then pcall(function() h.WalkSpeed = ws end) end
+	state.turboLive = false
+	state.turboMode = nil
+	state.turboSaved = nil
+	return true, "WalkSpeed restored " .. tostring(ws)
 end
 
 PACKX.train = function(need)
@@ -4148,6 +4222,16 @@ local stealDefs = {
 		end,
 	},
 	{
+		key = "turbo", title = "Turbo speed bypass",
+		sub = "sethiddenproperty WalkSpeed + micro-step glide with a matched velocity (glide 85 → 240, restores when off)",
+		get = function() return state.turboOn == true end,
+		set = function(v)
+			state.turboOn = v
+			local okB, whyB = PACKX.turbo(v)
+			log(v and ("turbo bypass ON · " .. tostring(whyB)) or ("turbo bypass OFF · " .. tostring(whyB)), v and "green" or "muted")
+		end,
+	},
+	{
 		key = "buyBest", title = "Buy best trail + best coach",
 		sub = "Presses the best affordable trail and coach in the shop (or the buy remotes) every 60s",
 		get = function() return state.buyOn == true end,
@@ -6199,6 +6283,24 @@ local function startAmbient()
 			end
 			antiAfkTick(now)
 			autoEquipTick(now)
+			if state.turboOn and now >= (state.turboAt or 0) then
+				state.turboAt = now + 2
+				local h = getHum()
+				if h then
+					local cur = nil
+					pcall(function() cur = tonumber(h.WalkSpeed) end)
+					local want = tonumber(state.turboSpeed) or 240
+					if cur and math.abs(cur - want) > 0.5 then
+						local shp = getFn("sethiddenproperty")
+						local done = false
+						if shp then
+							local okS, res = pcall(shp, h, "WalkSpeed", want)
+							done = okS and res ~= false
+						end
+						if not done then pcall(function() h.WalkSpeed = want end) end
+					end
+				end
+			end
 			if state.buyOn and now >= (state.buyAt or 0) then
 				state.buyAt = now + 60
 				task.spawn(function()
