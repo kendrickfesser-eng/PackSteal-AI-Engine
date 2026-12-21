@@ -2826,8 +2826,9 @@ end
 INVX.STAT_LABEL = {
 	size = "SIZE", damage = "DMG", health = "HP", money = "MONEY",
 	luck = "LUCK", boost = "BOOST", speed = "SPEED", value = "VALUE",
+	income = "INCOME", level = "LEVEL", grade = "GRADE",
 }
-INVX.STAT_ORDER = { "size", "damage", "health", "money", "luck", "boost", "speed", "value" }
+INVX.STAT_ORDER = { "income", "level", "size", "damage", "health", "money", "luck", "boost", "speed", "value", "grade" }
 INVX.STAT_DEFS = {
 	{ key = "size", words = { "size", "scale" } },
 	{ key = "damage", words = { "damage", "dmg", "dps", "attack", "power", "strength" } },
@@ -2923,12 +2924,35 @@ INVX.parseStats = function(texts)
 						end
 					end
 				end
+				if mut == nil and #clean <= 16 then
+					for _, word in ipairs({ "shiny", "hybrid", "secret", "divine", "awakened", "easter",
+						"golden", "emerald", "diamond", "cursed", "transcendent", "rainbow", "ghostly",
+						"metallic", "neon", "galaxy", "frost", "solar", "candy", "lunar" }) do
+						if INVX.hasWord(lower, word) then
+							mut = clean
+							break
+						end
+					end
+				end
 				if mut then
 					mut = mut:gsub("^[%s%-–—·•|]+", ""):gsub("%s+$", "")
 					local ml = mut:lower()
 					if mut ~= "" and #mut <= 24 and ml ~= "none" and ml ~= "no" and ml ~= "-" then
 						stats.mutated = mut
 					end
+				end
+			end
+			if stats.level == nil then
+				local lvl = clean:match("[Ll][Vv][Ll]?%.?%s*(%d+)") or clean:match("[Ll]evel%s*(%d+)")
+				if lvl then
+					stats.level = { text = "Lvl " .. lvl, num = tonumber(lvl) or 0 }
+				end
+			end
+			if stats.income == nil then
+				local yen = clean:match("([%d%,%.]+)%s*¥") or clean:match("¥%s*([%d%,%.]+)")
+				if yen then
+					local n = INVX.numberOf(yen)
+					if n > 0 then stats.income = { text = yen .. "¥/s", num = n } end
 				end
 			end
 			for _, def in ipairs(INVX.STAT_DEFS) do
@@ -3099,6 +3123,8 @@ INVX.smartScore = function(it)
 	score = score + math.min(900000, decade(numOf("damage")) * 45000)
 	score = score + math.min(400000, decade(numOf("health")) * 15000)
 	score = score + math.min(900000, decade(numOf("money")) * 40000)
+	score = score + math.min(900000, decade(numOf("income")) * 50000)
+	score = score + math.min(200000, decade(numOf("level")) * 20000)
 	score = score + math.min(500000, decade(numOf("luck")) * 30000)
 	score = score + math.min(200000, decade(numOf("speed")) * 8000)
 	score = score + math.min(150000, decade(numOf("value")) * 8000)
@@ -4600,11 +4626,54 @@ local function buildUI()
 			log("inv scan · " .. tostring(res), ok and "green" or "amber")
 		end)
 	end)
+	ui.invOverview = new("TextLabel", {
+		Parent = ui.invView, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 28), Size = UDim2.fromOffset(BASE_W - 24, 26),
+		Font = Enum.Font.Code, TextSize = 8, TextWrapped = true,
+		Text = "player - · lvl - · speed -\ncash - · income -/s · units -",
+		TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+		TextColor3 = COLOR.text,
+	})
+	ui.invChips = {}
+	local invChips = {
+		{ key = "all", label = "ALL", x = 8, w = 28 },
+		{ key = "best", label = "BEST", x = 38, w = 32 },
+		{ key = "worst", label = "WORST", x = 72, w = 38 },
+		{ key = "income", label = "INCOME", x = 112, w = 42 },
+		{ key = "rarity", label = "RARITY", x = 156, w = 42 },
+		{ key = "mutation", label = "MUT", x = 200, w = 28 },
+		{ key = "grade", label = "GRADE", x = 230, w = 38 },
+		{ key = "equipped", label = "EQ", x = 270, w = 22 },
+		{ key = "unequipped", label = "UNEQUIP", x = 294, w = 48 },
+		{ key = "recent", label = "RECENT", x = 344, w = 42 },
+	}
+	ui.invFilter = "all"
+	local chipRow = new("Frame", {
+		Parent = ui.invView, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(0, 54), Size = UDim2.fromOffset(BASE_W, 20),
+	})
+	for _, c in ipairs(invChips) do
+		local b = new("TextButton", {
+			Parent = chipRow,
+			Position = UDim2.fromOffset(c.x, 1), Size = UDim2.fromOffset(c.w, 18),
+			BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+			BackgroundColor3 = COLOR.surface,
+			Font = Enum.Font.GothamSemibold, TextSize = 7, Text = c.label,
+			TextColor3 = COLOR.muted,
+		})
+		corner(b, 5)
+		stroke(b, COLOR.line, 1)
+		b.Activated:Connect(function()
+			ui.invFilter = c.key
+			if refreshInv then refreshInv() end
+		end)
+		ui.invChips[c.key] = b
+	end
 	local invGrid = new("ScrollingFrame", {
 		Parent = ui.invView, Name = "InvList",
 		BackgroundTransparency = 1, BorderSizePixel = 0,
-		Position = UDim2.fromOffset(0, HEAD_H),
-		Size = UDim2.fromOffset(BASE_W, LIST_H),
+		Position = UDim2.fromOffset(0, HEAD_H + 50),
+		Size = UDim2.fromOffset(BASE_W, LIST_H - 50),
 		CanvasSize = UDim2.new(0, 0, 0, 0),
 		ScrollingDirection = Enum.ScrollingDirection.Y,
 		ScrollBarThickness = 3, ScrollBarImageTransparency = 0.4,
@@ -5407,6 +5476,10 @@ local function addInvTile(it, order, list, rankNo)
 		end
 		boxes[1] = { label = "INFO", value = info }
 	end
+	if type(stats.rarity) == "string" and stats.rarity ~= "" then
+		boxes[#boxes + 1] = { label = "RARITY", value = string.upper(clip(tostring(stats.rarity), 9)) }
+		if #boxes > 4 then table.remove(boxes, 5) end
+	end
 	local bx = 58
 	for _, b in ipairs(boxes) do
 		local box = new("Frame", {
@@ -5466,14 +5539,115 @@ refreshInv = function()
 	if not ui.invGrid or not ui.invEmpty then return end
 	local list = state.invAll or {}
 	if INVX.invHead then INVX.invHead() end
+	local function incOf(it)
+		local st = (it and it.stats) or {}
+		return (st.income and tonumber(st.income.num)) or 0
+	end
+	local function lvlOf(it)
+		local st = (it and it.stats) or {}
+		return (st.level and tonumber(st.level.num)) or 0
+	end
+	local function rarOf(it)
+		local st = (it and it.stats) or {}
+		return tonumber(st.rarityRank) or tonumber(it and it.rank) or 0
+	end
+	local owned, equipped, incomeSum = #list, 0, 0
+	local best, worst, uniq, dupes = nil, nil, 0, 0
+	local seenDup = {}
+	for _, it in ipairs(list) do
+		local st = it.stats or {}
+		local inc = incOf(it)
+		if it.equipped then equipped = equipped + 1 end
+		incomeSum = incomeSum + inc
+		if not best or inc > incOf(best) then best = it end
+		if not worst or inc < incOf(worst) then worst = it end
+		local dupKey = tostring(it.rawName or it.name):lower() .. "|" .. tostring(st.mutated or "")
+		if seenDup[dupKey] then dupes = dupes + 1 else seenDup[dupKey] = true; uniq = uniq + 1 end
+	end
+	local filterKey = tostring(ui.invFilter or "all")
+	local view = {}
+	for _, it in ipairs(list) do
+		local keep = true
+		if filterKey == "best" then
+			keep = best ~= nil and it.key == best.key
+		elseif filterKey == "worst" then
+			keep = worst ~= nil and it.key == worst.key
+		elseif filterKey == "equipped" then
+			keep = it.equipped == true
+		elseif filterKey == "unequipped" then
+			keep = it.equipped ~= true
+		elseif filterKey == "recent" then
+			keep = false
+		end
+		if keep then view[#view + 1] = it end
+	end
+	if filterKey == "recent" then
+		for i = #list, 1, -1 do
+			view[#view + 1] = list[i]
+			if #view >= 30 then break end
+		end
+	elseif filterKey == "income" then
+		table.sort(view, function(a, b)
+			local ia, ib = incOf(a), incOf(b)
+			if ia ~= ib then return ia > ib end
+			return (tonumber(a.smart) or 0) > (tonumber(b.smart) or 0)
+		end)
+	elseif filterKey == "rarity" then
+		table.sort(view, function(a, b)
+			local ra, rb = rarOf(a), rarOf(b)
+			if ra ~= rb then return ra > rb end
+			return incOf(a) > incOf(b)
+		end)
+	elseif filterKey == "grade" then
+		table.sort(view, function(a, b)
+			local ga = tostring(((a.stats or {}).grade or {}).text or "")
+			local gb = tostring(((b.stats or {}).grade or {}).text or "")
+			if ga ~= gb then return ga > gb end
+			return rarOf(a) > rarOf(b)
+		end)
+	elseif filterKey == "mutation" then
+		table.sort(view, function(a, b)
+			local ma = tostring(((a.stats or {}).mutated) or "")
+			local mb = tostring(((b.stats or {}).mutated) or "")
+			if ma ~= mb then return ma > mb end
+			return incOf(a) > incOf(b)
+		end)
+	end
+	if ui.invChips then
+		for k, b in pairs(ui.invChips) do
+			local on = k == filterKey
+			b.BackgroundColor3 = on and COLOR.cyan or COLOR.surface
+			b.TextColor3 = on and COLOR.bg or COLOR.muted
+		end
+	end
+	if ui.invOverview then
+		local speed = 0
+		pcall(function() speed = PACKX and PACKX.speedNow() or 0 end)
+		local cashRaw = PACKX and PACKX.statOf("Cash") or "-"
+		local function line(it)
+			if not it then return "-" end
+			local st = it.stats or {}
+			local bits = {}
+			if st.rarity then bits[#bits + 1] = string.upper(tostring(st.rarity)) end
+			if st.mutated then bits[#bits + 1] = string.upper(tostring(st.mutated)) end
+			bits[#bits + 1] = fmt(incOf(it)) .. "¥/s"
+			return clip(tostring(it.name) .. " · " .. table.concat(bits, " · "), 34)
+		end
+		local lvl = 0
+		for _, it in ipairs(list) do lvl = math.max(lvl, lvlOf(it)) end
+		ui.invOverview.Text = ("%s · lvl %s · speed %s · cash %s\nincome %s/s · %s/m · equipped %d/%d · owned %d · unique %d · dupes %d\nbest %s\nworst %s"):format(
+			tostring(LP and LP.Name or "-"), tostring(lvl > 0 and lvl or "-"), fmt(speed), tostring(cashRaw or "-"),
+			fmt(incomeSum), fmt(incomeSum * 60), equipped, math.max(equipped, 6), owned, uniq, dupes,
+			line(best), line(worst))
+	end
 	for _, child in ipairs(ui.invGrid:GetChildren()) do
 		if child.Name == "InvCard" then child:Destroy() end
 	end
 	local shown = 0
-	local lastCat = nil
-	for i, it in ipairs(list) do
+	for i, it in ipairs(view) do
 		if i > 96 then break end
-		if addInvTile(it, i, ui.invGrid, tonumber(it.order) or i) then shown = shown + 1 end
+		local rankNo = filterKey == "all" or filterKey == "unequipped" or filterKey == "equipped" and (tonumber(it.order) or i) or i
+		if addInvTile(it, i, ui.invGrid, rankNo) then shown = shown + 1 end
 	end
 	ui.invEmpty.Visible = false
 	if shown == 0 then
