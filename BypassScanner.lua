@@ -64,6 +64,11 @@ local function getChar()
 	return c, hrp, hum
 end
 
+local function getHRP()
+	local _, hrp = getChar()
+	return hrp
+end
+
 local function getAttrSnapshot()
 	local out = {}
 	local ch, hrp, hum = getChar()
@@ -345,27 +350,97 @@ local function scanScripts()
 	return hits, unreadable, #scripts
 end
 
--- ---- self test: it moves the character itself, so you do not have to walk ----------
+-- ---- self test: a 16-ray field + 30 movement methods brute forced, the best one wins ----
 local selfResults = {}
-local selfBestWalk, selfBestTween = nil, nil
+local selfBest = nil
 
-local function pickFreeDir(ch, hrp)
-	local best, bestD = Vector3.new(1, 0, 0), -1
+local function rayField(ch, hrp)
+	local field = {}
+	local bestDir, bestFree = Vector3.new(1, 0, 0), -1
+	local rp = nil
 	pcall(function()
-		local rp = RaycastParams.new()
+		rp = RaycastParams.new()
 		rp.FilterType = Enum.RaycastFilterType.Exclude
 		rp.FilterDescendantsInstances = { ch }
-		for _, d in ipairs({
-			Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0), Vector3.new(0, 0, 1), Vector3.new(0, 0, -1),
-			Vector3.new(0.7, 0, 0.7), Vector3.new(-0.7, 0, -0.7),
-		}) do
-			local hit = nil
-			pcall(function() hit = workspace:Raycast(hrp.Position + Vector3.new(0, 3, 0), d * 90, rp) end)
-			local free = hit and (hit.Position - hrp.Position).Magnitude or 90
-			if free > bestD then bestD, best = free, d.Unit end
-		end
 	end)
-	return best
+	if not rp then return field, bestDir, 0 end
+	for i = 0, 15 do
+		local a = (i / 16) * math.pi * 2
+		local d = Vector3.new(math.cos(a), 0, math.sin(a))
+		local hit = nil
+		pcall(function() hit = workspace:Raycast(hrp.Position + Vector3.new(0, 2, 0), d * 120, rp) end)
+		local free = 120
+		if hit and hit.Instance then free = (hit.Position - hrp.Position).Magnitude end
+		field[#field + 1] = { dir = d, free = free }
+		if free > bestFree then bestFree, bestDir = free, d end
+	end
+	return field, bestDir, bestFree
+end
+
+-- 30 movement methods: walk, jump-walk, Humanoid:Move direction, air tween, velocity, flat tween
+local function buildMethods()
+	local list = {}
+	local function add(name, kind, speed, lift)
+		list[#list + 1] = { name = name, kind = kind, speed = speed, lift = lift or 0 }
+	end
+	for _, sp in ipairs({ 16, 24, 36, 48, 64, 80, 120, 160 }) do add("walk " .. sp, "walk", sp) end
+	for _, sp in ipairs({ 32, 48, 64, 96 }) do add("jump-walk " .. sp, "jump", sp) end
+	for _, sp in ipairs({ 16, 32, 64, 96, 128 }) do add("Move dir " .. sp, "movedir", sp) end
+	for _, sp in ipairs({ 60, 90, 120, 150, 180, 240, 300, 360, 420 }) do add("tween " .. sp, "tween", sp, 4) end
+	for _, sp in ipairs({ 60, 120, 180 }) do add("vel " .. sp, "vel", sp) end
+	add("tween flat 120", "tween", 120, 0)
+	return list
+end
+
+local function runMethod(m, hrp, hum, startCF, dir, origWS)
+	pcall(function() hrp.CFrame = startCF; hrp.AssemblyLinearVelocity = Vector3.zero end)
+	pcall(function() hum.WalkSpeed = origWS end)
+	task.wait(0.2)
+	local before = hrp.Position
+	local goal = before + dir * (m.speed * 1.05)
+	local goalPos = before
+	local stepDist = m.speed * 0.05
+	local t0 = os.clock()
+	local last = before
+	local snapped = false
+	while os.clock() - t0 < 1.0 and running do
+		if m.kind == "walk" or m.kind == "jump" then
+			pcall(function() hum.WalkSpeed = m.speed end)
+			pcall(function() hum:MoveTo(goal) end)
+			if m.kind == "jump" and ((os.clock() - t0) % 0.5) < 0.06 then
+				pcall(function() hum.Jump = true end)
+			end
+		elseif m.kind == "movedir" then
+			pcall(function() hum.WalkSpeed = m.speed end)
+			pcall(function() hum:Move(dir, false) end)
+		elseif m.kind == "vel" then
+			pcall(function() hum.WalkSpeed = m.speed end)
+			pcall(function()
+				hum:MoveTo(before + dir * (m.speed * ((os.clock() - t0) + 0.2)))
+				hrp.AssemblyLinearVelocity = Vector3.new(dir.X * m.speed, hrp.AssemblyLinearVelocity.Y, dir.Z * m.speed)
+			end)
+		else -- tween: short CFrame steps (lifted in the air unless lift = 0)
+			pcall(function() hum.WalkSpeed = 0 end)
+			goalPos = goalPos + dir * stepDist
+			pcall(function()
+				local gp = goalPos + Vector3.new(0, m.lift, 0)
+				hrp.CFrame = CFrame.lookAt(gp, gp + dir)
+			end)
+		end
+		task.wait(0.05)
+		local cur = getHRP()
+		if cur then
+			local step = cur.Position - last
+			if step.Magnitude > CONFIG.SnapJumpStuds then snapped = true end
+			if step:Dot(dir) < -4 then snapped = true end
+			last = cur.Position
+		end
+	end
+	local after = getHRP() and getHRP().Position or before
+	local moved = (after - before).Magnitude
+	local expected = m.speed * 1.0
+	local okMove = moved >= expected * 0.5 and not snapped
+	return moved, expected, okMove, snapped
 end
 
 local function selfTest()
@@ -380,70 +455,27 @@ local function selfTest()
 	end
 	local startCF = hrp.CFrame
 	local origWS = tonumber(hum.WalkSpeed) or 16
-	local dir = pickFreeDir(ch, hrp)
-	put(("[self] self test · free direction %.2f, %.2f · start WalkSpeed %s"):format(dir.X, dir.Z, tostring(origWS)))
-	-- TEST A: real walking at growing WalkSpeed values (Humanoid:MoveTo, no input from you)
-	for _, sp in ipairs({ 16, 24, 32, 48, 64, 96, 128, 180 }) do
+	local _, dir, freeStuds = rayField(ch, hrp)
+	put(("[self] ray-field · 16 rays · best %.2f,%.2f free %.0f studs"):format(dir.X, dir.Z, freeStuds))
+	local methods = buildMethods()
+	put(("[self] brute force · %d movement methods"):format(#methods))
+	local best = nil
+	for i, m in ipairs(methods) do
 		if not running then break end
-		pcall(function() hrp.CFrame = startCF; hrp.AssemblyLinearVelocity = Vector3.zero end)
-		task.wait(0.25)
-		local before = hrp.Position
-		pcall(function() hum.WalkSpeed = sp end)
-		local goal = before + dir * sp * 1.6
-		local t0 = os.clock()
-		local last = before
-		local jumpedBack = false
-		while os.clock() - t0 < 1.2 and running do
-			pcall(function() hum:MoveTo(goal) end)
-			task.wait(0.05)
-			local cur = getHRP()
-			if cur then
-				local moved = cur.Position - last
-				if moved.Magnitude > CONFIG.SnapJumpStuds then
-					jumpedBack = true
-				end
-				if moved:Dot(dir) < -4 then jumpedBack = true end
-				last = cur.Position
+		local ok, moved, expected, okMove, snapped = pcall(runMethod, m, hrp, hum, startCF, dir, origWS)
+		if not ok then
+			moved, expected, okMove, snapped = 0, m.speed, false, false
+		end
+		if okMove then
+			local perSec = (moved :: number) / 1.0
+			if not best or perSec > best.perSec then
+				best = { idx = i, name = m.name, perSec = perSec, moved = moved }
+				selfBest = best
 			end
 		end
-		local after = getHRP() and getHRP().Position or before
-		local movedDist = (after - before).Magnitude
-		local expected = sp * 1.2
-		local okMove = movedDist >= expected * 0.55 and not jumpedBack
-		if okMove then selfBestWalk = sp end
-		put(("[self] walk speed %-4d → moved %5.1f / %5.1f studs · %s%s"):format(
-			sp, movedDist, expected, okMove and "OK" or "SNAP", jumpedBack and " (jump back seen)" or ""))
-		task.wait(0.3)
-	end
-	-- TEST B: tween burst (short CFrame steps in the air, no walking at all)
-	for _, sp in ipairs({ 40, 80, 120, 180, 260, 360 }) do
-		if not running then break end
-		pcall(function() hum.WalkSpeed = 0 end)
-		pcall(function() hrp.CFrame = startCF; hrp.AssemblyLinearVelocity = Vector3.zero end)
-		task.wait(0.25)
-		local before = hrp.Position
-		local goalPos = before
-		local stepDist = sp * 0.05
-		local t0 = os.clock()
-		local pulled = false
-		while os.clock() - t0 < 1.2 and running do
-			goalPos = goalPos + dir * stepDist
-			pcall(function() hrp.CFrame = CFrame.lookAt(goalPos, goalPos + dir) end)
-			task.wait(0.05)
-			local cur = getHRP()
-			if cur then
-				local off = cur.Position - goalPos
-				if off.Magnitude > 8 and off:Dot(dir) < -4 then pulled = true end
-			end
-		end
-		local after = getHRP() and getHRP().Position or before
-		local movedDist = (after - before).Magnitude
-		local expected = sp * 1.2
-		local okMove = movedDist >= expected * 0.6 and not pulled
-		if okMove then selfBestTween = sp end
-		put(("[self] tween speed %-4d → moved %5.1f / %5.1f studs · %s%s"):format(
-			sp, movedDist, expected, okMove and "OK" or "SNAP", pulled and " (pulled back)" or ""))
-		task.wait(0.3)
+		put(("[self] %2d/%-16s moved %5.1f / %5.1f · %s%s"):format(
+			i, m.name, moved, expected, okMove and "OK" or "SNAP", snapped and " (snap-back)" or ""))
+		task.wait(0.2)
 	end
 	pcall(function() hum.WalkSpeed = origWS end)
 	pcall(function() hrp.CFrame = startCF; hrp.AssemblyLinearVelocity = Vector3.zero end)
@@ -451,8 +483,12 @@ local function selfTest()
 		hum:Move(Vector3.zero, false)
 		hum:MoveTo(startCF.Position)
 	end)
-	put(("[self] restored · WalkSpeed %s · back to the start · best walk %s · best tween %s"):format(
-		tostring(origWS), tostring(selfBestWalk or "none"), tostring(selfBestTween or "none")))
+	if best then
+		put(("[self] BEST · method %d %s → %.0f studs/s (%.1f studs moved) · back at start"):format(
+			best.idx, best.name, best.perSec, best.moved))
+	else
+		put("[self] BEST · none — every method snapped back · back at start")
+	end
 end
 
 -- ---- start -----------------------------------------------------------------------
@@ -548,8 +584,8 @@ report = function()
 	add("--- SELF TEST (the scanner moved the character itself) ---")
 	for _, l in ipairs(selfResults) do add("  " .. l) end
 	if #selfResults == 0 then add("  (not run yet)") end
-	add(("  sweet spot: walk ≤ %s · tween ≤ %s"):format(
-		tostring(selfBestWalk or "none"), tostring(selfBestTween or "none")))
+	add(("  best outcome: %s"):format(
+		selfBest and ("method %d %s → %.0f studs/s"):format(selfBest.idx, selfBest.name, selfBest.perSec) or "none yet"))
 	add("")
 	add("--- SERVER → CLIENT CALLS ---")
 	for _, c in ipairs(incoming) do
