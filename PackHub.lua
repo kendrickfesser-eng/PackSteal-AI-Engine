@@ -416,6 +416,9 @@ local function packScore(entry)
 		+ (entry.mutationScore or 0) * 1e3
 		+ (entry.weight or 0) * 10
 	if entry.placed then score = score - 2e5 end
+	-- zone packs (Workspace.Game.Packs) are the real steal targets; plot units come after
+	if entry.inZone then score = score + 1e9 end
+	if entry.inPlot and not entry.inZone then score = score - 1e8 end
 	return score
 end
 
@@ -696,6 +699,16 @@ local function validatePack(model, ownPlot)
 	pcall(function() weight = tonumber(model:GetAttribute("Weight")) or 0 end)
 	local luck, luckSrc = packLuckOf(model, name)
 	local ppos = promptAnchor(prompt)
+	local inZone, inPlot = false, false
+	pcall(function()
+		local gameF = workspace:FindFirstChild("Game")
+		local packs = gameF and gameF:FindFirstChild("Packs")
+		if packs and model:IsDescendantOf(packs) then inZone = true end
+	end)
+	pcall(function()
+		local plots = workspace:FindFirstChild("Plots")
+		if plots and model:IsDescendantOf(plots) then inPlot = true end
+	end)
 	local entry = {
 		model = model,
 		id = id ~= nil and tostring(id) or name,
@@ -703,6 +716,8 @@ local function validatePack(model, ownPlot)
 		position = ppos or pos,
 		modelPos = pos,
 		promptPos = ppos,
+		inZone = inZone,
+		inPlot = inPlot,
 		rarity = rarity,
 		rarityRank = RARITY_RANK[tostring(rarity or "")] or 0,
 		mutation = mutation,
@@ -2006,6 +2021,8 @@ end
 
 local function stealEntry(entry)
 	if not entry or not entry.model or not entry.model.Parent then return false, "no_pack" end
+	state.stealAbort = false
+	ui.halt = false
 	local tStart = os.clock()
 	state.target = entry
 	state.targetText = ("%s · luck %s · %s"):format(
@@ -2195,11 +2212,12 @@ local function runStealCycle()
 			tries = tries + 1
 			local target = nil
 			local now = os.clock()
-			for pass = 1, 2 do
+			for pass = 1, 3 do
 				for _, e in ipairs(entries) do
 					if e.model and e.model.Parent
 						and (not state.blacklist[e.model] or state.blacklist[e.model] < now)
-						and (pass == 2 or e.stealPrompt) then
+						and (pass == 3 or e.stealPrompt)
+						and (pass >= 2 or e.inZone) then
 						target = e
 						break
 					end
