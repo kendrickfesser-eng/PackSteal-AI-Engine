@@ -17,12 +17,23 @@
 
 	Sub-tabs inside PACK:
 	  STEAL  — toggle switches (green ON / gray OFF): auto steal (best luck
-	           pack → steal prompt → carry → home → place), auto sell, auto
-	           claim, treadmill autotap, equip best, auto rebirth + buttons.
+	           pack → speed check → treadmill + 2x train if too slow for the
+	           pack's NPC → steal prompt → carry → home → place), auto sell,
+	           auto claim, treadmill autotap, equip best, auto rebirth,
+	           anti-AFK, auto load, auto equip best, auto scan, auto snap
+	           test, auto train, buy best trail + best coach.
 	  PACKS  — scans every zone (stream request), lists packs by luck score,
 	           marks the best luck pack, tap a row to steal it once.
-	  MOVE   — adaptive hop movement: pace, step, snap-backs, verify hops,
-	           snap-back speed test (MovementScanner logic) → fastest safe.
+	  INV    — opens the game inventory by itself, reads every unit / gear /
+	           item / aura / pack tile, selects the top ones to read their
+	           real stats (size · damage · health · money/s · mutated) and
+	           shows one card per item going down the list.
+	  RANK   — ranks the best things across every category with a smart
+	           score (rarity + mutated + damage + money/s + health + size +
+	           boost); tap a card to equip it, hold to copy.
+	  MOVE   — pure walking with the game's own Humanoid:MoveTo and your real
+	           speed (no CFrame / no WalkSpeed writes) · too slow for the
+	           NPC → treadmill until fast enough · snap test stays.
 	  REMOTES— game remotes, searchable, fire sheet with saved arguments.
 	  UI     — PlayerGui buttons: tap to press, hold to copy path.
 	  DASH   — live dashboard of everything it is doing + issues + COPY report.
@@ -874,10 +885,17 @@ local state = {
 	flagsLoaded = false,
 	blacklist = {},
 	autoScan = true,
+	autoTune = true,
 	aiFixes = 0,
 	invAll = {},
 	invAllAt = 0,
 	invText = "not scanned yet",
+	autoTrain = true,
+	trainText = "-",
+	speedText = "-",
+	buyOn = false,
+	buyAt = 0,
+	buyText = "-",
 }
 
 local ui = { tab = "steal" }
@@ -1519,6 +1537,352 @@ local function pickBest(entries)
 	return nil
 end
 
+-- ---- walk speed, treadmill, 2x train, best trail / best coach -------------------
+local PACKX = {}
+
+PACKX.parseNum = function(raw)
+	local s = tostring(raw or ""):lower()
+	s = s:gsub("%s+", "")
+	while true do
+		local fixed = s:gsub("(%d),(%d%d%d)", "%1%2")
+		if fixed == s then break end
+		s = fixed
+	end
+	s = s:gsub("(%d),(%d)", "%1.%2")
+	local digits, suffix = s:match("([%d]+%.?%d*)([kmbt]?)")
+	local v = tonumber(digits or "") or 0
+	if suffix == "k" then v = v * 1e3
+	elseif suffix == "m" then v = v * 1e6
+	elseif suffix == "b" then v = v * 1e9
+	elseif suffix == "t" then v = v * 1e12 end
+	return v
+end
+
+PACKX.statOf = function(name)
+	local v = nil
+	pcall(function()
+		local ls = LP and LP:FindFirstChild("leaderstats")
+		local node = ls and ls:FindFirstChild(name)
+		if node then v = node.Value end
+	end)
+	return v
+end
+
+PACKX.speedNow = function()
+	local n = PACKX.parseNum(PACKX.statOf("Speed"))
+	if n > 0 then return n, "leaderstats" end
+	local h = getHum()
+	local ws = 0
+	pcall(function() ws = tonumber(h and h.WalkSpeed) or 0 end)
+	if ws > 0 then return ws, "walkspeed" end
+	return 0, "none"
+end
+
+PACKX.needSpeedFor = function(entry)
+	local need, src = 0, nil
+	if not entry then return 0, nil end
+	local model = entry.model
+	if model then
+		pcall(function()
+			for _, attr in ipairs({ "Speed", "RequiredSpeed", "EnemySpeed", "WalkSpeed" }) do
+				local v = model:GetAttribute(attr)
+				if v ~= nil then
+					local n = PACKX.parseNum(v)
+					if n > need then need, src = n, "pack:" .. attr end
+				end
+			end
+		end)
+		local enemy = nil
+		pcall(function() enemy = model:FindFirstChild("Enemy") end)
+		if not enemy then
+			pcall(function()
+				local gameF = workspace:FindFirstChild("Game")
+				local packs = gameF and gameF:FindFirstChild("Packs")
+				local st = packs and entry.stage and packs:FindFirstChild(tostring(entry.stage))
+				if st then enemy = st:FindFirstChild("Enemy") end
+			end)
+		end
+		if enemy then
+			pcall(function()
+				for _, attr in ipairs({ "Speed", "WalkSpeed", "RequiredSpeed" }) do
+					local v = enemy:GetAttribute(attr)
+					if v ~= nil then
+						local n = PACKX.parseNum(v)
+						if n > need then need, src = n, "enemy:" .. attr end
+					end
+				end
+				for _, d in ipairs(enemy:GetDescendants()) do
+					local okH, isH = pcall(function() return d:IsA("Humanoid") end)
+					if okH and isH then
+						local ws = tonumber(d.WalkSpeed) or 0
+						if ws > need then need, src = ws, "enemy:walkspeed" end
+					end
+					for _, attr in ipairs({ "Speed", "WalkSpeed", "RequiredSpeed" }) do
+						local okA, v = pcall(function() return d:GetAttribute(attr) end)
+						if okA and v ~= nil then
+							local n = PACKX.parseNum(v)
+							if n > need then need, src = n, "enemy:" .. attr end
+						end
+					end
+				end
+			end)
+		end
+	end
+	return need, src
+end
+
+PACKX.findTreadmill = function(base)
+	local tm = nil
+	local plot = base and base.plot or nil
+	if plot then
+		pcall(function()
+			for _, d in ipairs(plot:GetDescendants()) do
+				local n = tostring(d.Name):lower()
+				if n:find("treadmil", 1, true) or n:find("treadmill", 1, true) then
+					if d:IsA("BasePart") then tm = d; break end
+					local part = d:FindFirstChildWhichIsA("BasePart", true)
+					if part then tm = part; break end
+				end
+			end
+		end)
+	end
+	if not tm then
+		local r = getHRP()
+		local bestD = math.huge
+		pcall(function()
+			local plots = workspace:FindFirstChild("Plots")
+			if not plots or not r then return end
+			for _, d in ipairs(plots:GetDescendants()) do
+				if d:IsA("BasePart") then
+					local n = tostring(d.Name):lower()
+					if n:find("treadmil", 1, true) or n:find("treadmill", 1, true) then
+						local dist = (d.Position - r.Position).Magnitude
+						if dist < bestD then bestD, tm = dist, d end
+					end
+				end
+			end
+		end)
+	end
+	return tm
+end
+
+PACKX.trainPromptNear = function(tm)
+	local found = nil
+	if not tm then return nil end
+	local roots = { tm }
+	pcall(function() if tm.Parent then roots[#roots + 1] = tm.Parent end end)
+	pcall(function() if tm.Parent and tm.Parent.Parent then roots[#roots + 1] = tm.Parent.Parent end end)
+	for _, root in ipairs(roots) do
+		pcall(function()
+			for _, d in ipairs(root:GetDescendants()) do
+				if d:IsA("ProximityPrompt") then
+					local text = promptText(d)
+					if text:find("train", 1, true) or text:find("tread", 1, true)
+						or text:find("run", 1, true) or text:find("sprint", 1, true) or text:find("speed", 1, true) then
+						local p = d.Parent
+						local pos = nil
+						if p and p:IsA("BasePart") then pos = p.Position end
+						if not pos or (pos - tm.Position).Magnitude < 28 then
+							found = d
+							return
+						end
+					end
+				end
+			end
+		end)
+		if found then break end
+	end
+	return found
+end
+
+PACKX.ownScreen = function()
+	if ui.gui then return ui.gui end
+	if ui.root then
+		local scr = nil
+		pcall(function() scr = ui.root:FindFirstAncestorWhichIsA("ScreenGui") end)
+		return scr
+	end
+	return nil
+end
+
+PACKX.train2x = function()
+	local best, fallback = nil, nil
+	pcall(function()
+		local pg = guiRoot()
+		if not pg then return end
+		local own = PACKX.ownScreen()
+		for _, d in ipairs(pg:GetDescendants()) do
+			local okB, isB = pcall(function() return d:IsA("GuiButton") end)
+			if okB and isB then
+				local skip = false
+				if own then pcall(function() skip = d:IsDescendantOf(own) end) end
+				if not skip then
+					local okV, vis = pcall(function() return d.Visible end)
+					if okV and vis ~= false then
+						local hay = ""
+						pcall(function() hay = tostring(d.Name):lower() end)
+						pcall(function() if type(d.Text) == "string" then hay = hay .. " " .. d.Text:lower() end end)
+						if (hay:find("2x", 1, true) or hay:find("double", 1, true) or hay:find("x2", 1, true))
+							and (hay:find("train", 1, true) or hay:find("tread", 1, true) or hay:find("speed", 1, true) or hay:find("walk", 1, true)) then
+							if not fallback then fallback = d end
+							if not hay:find("robux", 1, true) and not hay:find("pass", 1, true) then
+								best = d
+								return
+							end
+						end
+					end
+				end
+			end
+		end
+	end)
+	local btn = best or fallback
+	if btn then
+		local okP, whyP = pressButton(btn)
+		if okP then return true, "2x train button pressed" end
+		local okR = callPath("Treadmill.Boost")
+		if okR then return true, "Treadmill.Boost" end
+		return false, "2x train press failed · " .. tostring(whyP)
+	end
+	local okR = callPath("Treadmill.Boost")
+	if okR then return true, "Treadmill.Boost" end
+	return false, "no 2x train button"
+end
+
+PACKX.train = function(need)
+	need = tonumber(need) or 0
+	local base = ownBase(true)
+	local tm = PACKX.findTreadmill(base)
+	if not tm then return false, "no treadmill in your plot" end
+	local okT, whyT = travelTo(tm.Position, {
+		arrive = 4, maxTime = 25,
+		stopWhen = function() return ui.halt == true end,
+	})
+	if ui.halt then return false, "halted" end
+	if not okT then return false, "travel_" .. tostring(whyT) end
+	local ok2, how2 = PACKX.train2x()
+	log("2x train · " .. tostring(how2), ok2 and "green" or "amber")
+	local prompt = PACKX.trainPromptNear(tm)
+	local t0 = os.clock()
+	local nextTap, nextHold, nextBoost = 0, 0, os.clock() + 6
+	while os.clock() - t0 < 45 do
+		if ui.halt then return false, "halted" end
+		local speed = PACKX.speedNow()
+		if need > 0 and speed >= need then
+			return true, ("speed %s ≥ %s"):format(fmt(speed), fmt(need))
+		end
+		local r = getHRP()
+		if r and flatDist(r.Position, tm.Position) > 9 then
+			local h = getHum()
+			if h then pcall(function() h:MoveTo(tm.Position) end) end
+		end
+		local now = os.clock()
+		if now >= nextTap then
+			nextTap = now + 0.4
+			tapNow()
+		end
+		if now >= nextHold then
+			nextHold = now + 1.2
+			if not (prompt and prompt.Parent) then prompt = PACKX.trainPromptNear(tm) end
+			if prompt and prompt.Parent then
+				pcall(function()
+					prompt.Enabled = true
+					prompt.MaxActivationDistance = math.max(tonumber(prompt.MaxActivationDistance) or 10, 14)
+					prompt.RequiresLineOfSight = false
+				end)
+				holdPrompt(prompt)
+			end
+		end
+		if now >= nextBoost then
+			nextBoost = now + 6
+			PACKX.train2x()
+		end
+		task.wait(0.12)
+	end
+	local speed = PACKX.speedNow()
+	if need > 0 and speed >= need then
+		return true, ("speed %s ≥ %s"):format(fmt(speed), fmt(need))
+	end
+	return false, ("timeout · speed %s < %s"):format(fmt(speed), fmt(need))
+end
+
+PACKX.cardTexts = function(btn)
+	local out = {}
+	pcall(function() if type(btn.Text) == "string" and btn.Text ~= "" then out[#out + 1] = btn.Text end end)
+	local p = btn
+	for _ = 1, 3 do
+		p = p and p.Parent
+		if not p then break end
+		pcall(function()
+			for _, c in ipairs(p:GetChildren()) do
+				local okT, isT = pcall(function() return c:IsA("TextLabel") end)
+				if okT and isT and type(c.Text) == "string" and c.Text ~= "" then
+					out[#out + 1] = c.Text
+				end
+			end
+		end)
+	end
+	return out
+end
+
+PACKX.buyBest = function(kind)
+	local cash = PACKX.parseNum(PACKX.statOf("Cash"))
+	local pg = guiRoot()
+	if not pg then return false, "no PlayerGui" end
+	local own = PACKX.ownScreen()
+	local best, bestPrice = nil, -1
+	pcall(function()
+		for _, d in ipairs(pg:GetDescendants()) do
+			local okB, isB = pcall(function() return d:IsA("GuiButton") end)
+			if okB and isB then
+				local skip = false
+				if own then pcall(function() skip = d:IsDescendantOf(own) end) end
+				if not skip then
+					local okV, vis = pcall(function() return d.Visible end)
+					if okV and vis ~= false then
+						local hay = ""
+						pcall(function() hay = tostring(d.Name):lower() end)
+						pcall(function() if type(d.Text) == "string" then hay = hay .. " " .. d.Text:lower() end end)
+						local hitKind = hay:find(kind, 1, true) or (kind == "coach" and hay:find("trainer", 1, true))
+						if hitKind and (hay:find("buy", 1, true) or hay:find("purchase", 1, true)
+							or hay:find("hire", 1, true) or hay:find("unlock", 1, true)) then
+							local price = 0
+							for _, t in ipairs(PACKX.cardTexts(d)) do
+								local s = tostring(t)
+								if s:find("%d") then
+									local n = PACKX.parseNum(s)
+									if n > price then price = n end
+								end
+							end
+							if price > bestPrice and (cash <= 0 or price <= cash) then
+								bestPrice, best = price, d
+							end
+						end
+					end
+				end
+			end
+		end
+	end)
+	if best then
+		local okP, whyP = pressButton(best)
+		if okP then
+			return true, ("best %s bought · %s"):format(tostring(kind), bestPrice > 0 and fmt(bestPrice) or "ok")
+		end
+		log("buy press failed · " .. tostring(whyP), "amber")
+	end
+	if kind == "coach" then
+		for _, p in ipairs({ "Coaches.Purchase", "Coaches.Buy", "Coaches.Hire", "Coaches.Upgrade", "Coaches.Equip" }) do
+			local okR = callPath(p)
+			if okR then return true, tostring(p) end
+		end
+	else
+		for _, p in ipairs({ "Trails.Purchase", "Trails.Buy", "Trail.Purchase", "Trail.Buy", "Trails.Equip" }) do
+			local okR = callPath(p)
+			if okR then return true, tostring(p) end
+		end
+	end
+	return false, "no " .. tostring(kind) .. " buy button found"
+end
+
 local function stealEntry(entry)
 	if not entry or not entry.model or not entry.model.Parent then return false, "no_pack" end
 	local tStart = os.clock()
@@ -1533,6 +1897,25 @@ local function stealEntry(entry)
 		return false, "no_prompt"
 	end
 	setPhase("stealing", "cyan")
+	if state.autoTrain ~= false then
+		local need, needSrc = PACKX.needSpeedFor(entry)
+		local mine, mineSrc = PACKX.speedNow()
+		state.speedText = ("%s speed (%s) · need %s (%s)"):format(
+			fmt(mine), tostring(mineSrc), need > 0 and fmt(need) or "-", tostring(needSrc or "-"))
+		if need > 0 and mine < need then
+			state.task = "train for speed"
+			state.trainText = ("speed %s < %s (%s) → treadmill"):format(fmt(mine), fmt(need), tostring(needSrc))
+			log("slow for " .. tostring(entry.name) .. " · " .. state.trainText, "amber")
+			local okTr, whyTr = PACKX.train(need)
+			state.trainText = "treadmill · " .. tostring(whyTr)
+			log("treadmill · " .. tostring(whyTr), okTr and "green" or "amber")
+			if ui.halt then
+				recordHistory(entry, false, "halted", (os.clock() - tStart) * 1000)
+				return false, "halted"
+			end
+			if refreshMoveRows then refreshMoveRows() end
+		end
+	end
 	state.task = "travel to pack"
 	local okT, whyT = travelTo(entry.position, {
 		arrive = 6,
@@ -1713,18 +2096,34 @@ local function saveFlags()
 	local flags = {
 		steal = state.stealOn, sell = state.sellOn, claim = state.claimOn, tap = state.tapOn,
 		equip = state.equipOn, rebirth = state.rebirthOn, antiAfk = state.antiAfk,
-		autoLoad = state.autoLoad, autoEquip = state.autoEquip, autoScan = state.autoScan ~= false,
+		autoLoad = state.autoLoad, autoEquip = state.autoEquip,
+		autoScan = state.autoScan ~= false, autoTune = state.autoTune ~= false,
 	}
 	local ok, enc = pcall(function() return service("HttpService"):JSONEncode(flags) end)
 	if ok and type(enc) == "string" then pcall(writefile, FLAGS_FILE, enc) end
 end
 
 local function queueAutoLoad()
-	local q = getFn("queue_on_teleport")
-	if not q then return false end
 	local code = "loadstring(game:HttpGet(\"" .. LOADER_URL .. "\"))()"
-	local ok = pcall(q, code)
-	return ok
+	local tried = false
+	local q = getFn("queue_on_teleport")
+	if q then
+		tried = true
+		local ok = pcall(q, code)
+		if ok then return true end
+	end
+	if syn and type(syn.queue_on_teleport) == "function" then
+		tried = true
+		local ok = pcall(syn.queue_on_teleport, code)
+		if ok then return true end
+	end
+	local q2 = getFn("queueonteleport") or getFn("setqueueonteleport")
+	if q2 then
+		tried = true
+		local ok = pcall(q2, code)
+		if ok then return true end
+	end
+	return false, tried and "queue failed" or "queue_on_teleport missing"
 end
 
 local function loadFlags()
@@ -1738,6 +2137,7 @@ local function loadFlags()
 	state.autoLoad = dec.autoLoad == true
 	if dec.antiAfk == false then state.antiAfk = false end
 	if dec.autoScan == false then state.autoScan = false end
+	if dec.autoTune == false then state.autoTune = false end
 	if state.autoLoad then
 		state.stealOn = dec.steal == true
 		state.sellOn = dec.sell == true
@@ -2298,6 +2698,14 @@ INVX.findCategoryTabs = function()
 	local words = { "items", "gears", "mounts", "units", "packs", "auras" }
 	local pg = guiRoot()
 	if not pg then return tabs end
+	local inv = findInventoryRoot()
+	local grid = nil
+	if inv then
+		pcall(function()
+			local sf = inv:FindFirstChild("ScrollingFrame", true)
+			if sf then grid = sf:FindFirstChild("UIGridFrame", true) or sf end
+		end)
+	end
 	pcall(function()
 		local bpg = pg:FindFirstChild("BackpackGui")
 		if not bpg then return end
@@ -2305,17 +2713,22 @@ INVX.findCategoryTabs = function()
 		for _, d in ipairs(bpg:GetDescendants()) do
 			local okB, isB = pcall(function() return d:IsA("GuiButton") end)
 			if okB and isB then
-				local hay = ""
-				pcall(function() hay = tostring(d.Name):lower() end)
-				pcall(function()
-					local own = d.Text
-					if type(own) == "string" then hay = hay .. " " .. own:lower() end
-				end)
-				for _, word in ipairs(words) do
-					if not seen[word] and hay:find(word, 1, true) then
-						seen[word] = true
-						tabs[#tabs + 1] = { word = word:upper(), btn = d }
-						break
+				local okV, vis = pcall(function() return d.Visible end)
+				local inGrid = false
+				if grid then pcall(function() inGrid = d:IsDescendantOf(grid) end) end
+				if okV and vis ~= false and not inGrid then
+					local hay = ""
+					pcall(function() hay = tostring(d.Name):lower() end)
+					pcall(function()
+						local own = d.Text
+						if type(own) == "string" then hay = hay .. " " .. own:lower() end
+					end)
+					for _, word in ipairs(words) do
+						if not seen[word] and hay:find(word, 1, true) then
+							seen[word] = true
+							tabs[#tabs + 1] = { word = word:upper(), btn = d }
+							break
+						end
 					end
 				end
 			end
@@ -2380,32 +2793,384 @@ INVX.countTextOf = function(texts)
 	return count
 end
 
-INVX.scanInventoryAll = function()
+INVX.STAT_LABEL = {
+	size = "SIZE", damage = "DMG", health = "HP", money = "MONEY",
+	luck = "LUCK", boost = "BOOST", speed = "SPEED", value = "VALUE",
+}
+INVX.STAT_ORDER = { "size", "damage", "health", "money", "luck", "boost", "speed", "value" }
+INVX.STAT_DEFS = {
+	{ key = "size", words = { "size", "scale" } },
+	{ key = "damage", words = { "damage", "dmg", "dps", "attack", "power", "strength" } },
+	{ key = "health", words = { "health", "hp", "life" } },
+	{ key = "money", words = { "money", "income", "cash", "coins", "earn", "profit" } },
+	{ key = "luck", words = { "luck" } },
+	{ key = "boost", words = { "boost", "multiplier" } },
+	{ key = "speed", words = { "speed", "walkspeed" } },
+	{ key = "value", words = { "value", "cost", "price", "sell", "worth" } },
+}
+
+INVX.hasWord = function(lower, word)
+	local i = 1
+	while true do
+		local s, e = lower:find(word, i, true)
+		if not s then return nil end
+		local before = s > 1 and lower:sub(s - 1, s - 1) or " "
+		if not before:match("%a") then return s, e end
+		i = e + 1
+	end
+end
+
+INVX.numberOf = function(str)
+	local s = tostring(str or ""):lower()
+	while true do
+		local fixed = s:gsub("(%d),(%d%d%d)", "%1%2")
+		if fixed == s then break end
+		s = fixed
+	end
+	s = s:gsub("(%d),(%d)", "%1.%2")
+	local digits, suffix = s:match("([%d]+%.?%d*)([kmbt]?)")
+	local v = tonumber(digits or "") or 0
+	if suffix == "k" then v = v * 1e3
+	elseif suffix == "m" then v = v * 1e6
+	elseif suffix == "b" then v = v * 1e9
+	elseif suffix == "t" then v = v * 1e12 end
+	local pct = s:find("%%", 1, true) ~= nil
+	return v, pct
+end
+
+INVX.parseStats = function(texts)
+	local stats = { rarityRank = 0 }
+	local function cleanText(raw)
+		local s = stripTags(raw)
+		s = s:gsub("%s+", " ")
+		s = s:gsub("^%s+", "")
+		s = s:gsub("%s+$", "")
+		return s
+	end
+	local function valueOf(clean, word)
+		local wl = tostring(word)
+		local at = clean:lower():find(wl, 1, true)
+		local colon = clean:find(":", 1, true) or clean:find("=", 1, true)
+		local value = ""
+		if colon then
+			value = clean:sub(colon + 1)
+		elseif at then
+			local after = clean:sub(at + #wl)
+			local before = clean:sub(1, at - 1)
+			if after:match("%d") then
+				value = after
+			elseif before:match("%d") then
+				value = before
+			end
+		end
+		value = value:gsub("^[%s%-–—·•|]+", ""):gsub("%s+$", "")
+		if #value > 20 then value = value:sub(1, 20) end
+		return value
+	end
+	for _, raw in ipairs(texts or {}) do
+		local clean = cleanText(raw)
+		if clean ~= "" then
+			local lower = clean:lower()
+			local rank, word = rarityRankOf(clean)
+			if rank > (stats.rarityRank or 0) then
+				stats.rarityRank = rank
+				stats.rarity = word or ""
+			end
+			if stats.mutated == nil then
+				local mut = nil
+				if INVX.hasWord(lower, "mutat") then
+					mut = clean
+					local colon = clean:find(":", 1, true)
+					if colon then mut = clean:sub(colon + 1) end
+				else
+					local colon = clean:find(":", 1, true)
+					if colon then
+						local tail = clean:sub(colon + 1)
+						local tl = tail:lower()
+						if INVX.hasWord(tl, "shiny") or INVX.hasWord(tl, "golden") or INVX.hasWord(tl, "rainbow")
+							or INVX.hasWord(tl, "gilded") or INVX.hasWord(tl, "divine") then
+							mut = tail
+						end
+					end
+				end
+				if mut then
+					mut = mut:gsub("^[%s%-–—·•|]+", ""):gsub("%s+$", "")
+					local ml = mut:lower()
+					if mut ~= "" and #mut <= 24 and ml ~= "none" and ml ~= "no" and ml ~= "-" then
+						stats.mutated = mut
+					end
+				end
+			end
+			for _, def in ipairs(INVX.STAT_DEFS) do
+				if stats[def.key] == nil then
+					for _, word in ipairs(def.words) do
+						if INVX.hasWord(lower, word) then
+							local value = valueOf(clean, word)
+							if value ~= "" then
+								local num, pct = INVX.numberOf(value)
+								stats[def.key] = { text = value, num = num, pct = pct }
+								if def.key == "boost" then
+									stats.boostNum = pct and num or (num * 100)
+								end
+							end
+							break
+						end
+					end
+				end
+			end
+			if stats.boost == nil then
+				local plus = clean:match("(%+%d+%.?%d*)%%")
+				if plus then
+					local num = tonumber(plus:match("%d+%.?%d*")) or 0
+					stats.boost = { text = plus .. "%", num = num, pct = true }
+					stats.boostNum = num
+				end
+			end
+		end
+	end
+	return stats
+end
+
+INVX.ownScreen = function()
+	if ui.gui then return ui.gui end
+	if ui.root then
+		local scr = nil
+		pcall(function() scr = ui.root:FindFirstAncestorWhichIsA("ScreenGui") end)
+		return scr
+	end
+	return nil
+end
+
+INVX.findInventoryButton = function()
+	local pg = guiRoot()
+	if not pg then return nil end
+	local own = INVX.ownScreen()
 	local inv = findInventoryRoot()
-	if not inv or not inventoryVisible(inv) then
-		state.invText = "inventory closed"
+	local best, bestScore = nil, 0
+	pcall(function()
+		for _, d in ipairs(pg:GetDescendants()) do
+			local okB, isB = pcall(function() return d:IsA("GuiButton") end)
+			if okB and isB then
+				local okV, vis = pcall(function() return d.Visible end)
+				if okV and vis ~= false then
+					local skip = false
+					if own then pcall(function() skip = d:IsDescendantOf(own) end) end
+					if not skip and inv then pcall(function() skip = d:IsDescendantOf(inv) end) end
+					if not skip then
+						local name, text = "", ""
+						pcall(function() name = tostring(d.Name) end)
+						pcall(function() if type(d.Text) == "string" then text = d.Text end end)
+						local hay = (name .. " " .. stripTags(text)):lower()
+						local score = 0
+						if hay:find("inventory", 1, true) then
+							score = 6
+						elseif hay:find("backpack", 1, true) then
+							score = 5
+						elseif hay:find("bag", 1, true) then
+							score = 4
+						elseif hay:find("units", 1, true) or hay:find("packs", 1, true)
+							or hay:find("gears", 1, true) or hay:find("auras", 1, true) then
+							score = 2
+						end
+						if score > 0 then
+							if hay:find("close", 1, true) or hay:find("equip", 1, true) or hay:find("search", 1, true)
+								or hay:find("sort", 1, true) or hay:find("sell", 1, true) or hay:find("delete", 1, true)
+								or hay:find("unequip", 1, true) then
+								score = 0
+							end
+							if name:lower() == "x" then score = 0 end
+						end
+						if score > bestScore then
+							bestScore = score
+							best = d
+						end
+					end
+				end
+			end
+		end
+	end)
+	return best
+end
+
+INVX.ensureOpen = function()
+	local inv = findInventoryRoot()
+	if inv and inventoryVisible(inv) then return true, inv, "open" end
+	if ui.invOpening then return false, inv, "opening inventory…" end
+	local btn = INVX.findInventoryButton()
+	if not btn then
+		return false, inv, inv and "inventory closed" or "inventory not found"
+	end
+	ui.invOpening = true
+	pcall(function() pressButton(btn) end)
+	for _ = 1, 20 do
+		task.wait(0.05)
+		local now = findInventoryRoot()
+		if now and inventoryVisible(now) then
+			task.wait(0.14)
+			ui.invOpening = false
+			return true, findInventoryRoot() or now, "opened"
+		end
+	end
+	ui.invOpening = false
+	return false, inv, "open button did not open the inventory"
+end
+
+INVX.panelTexts = function(inv, grid)
+	local out = {}
+	local pg = guiRoot()
+	if not pg then return out end
+	local top = nil
+	pcall(function()
+		local p = inv
+		while p and p.Parent and p.Parent ~= pg do p = p.Parent end
+		top = p
+	end)
+	if not top then return out end
+	local own = INVX.ownScreen()
+	local n = 0
+	pcall(function()
+		for _, d in ipairs(top:GetDescendants()) do
+			n = n + 1
+			if n > 800 then break end
+			local okT, isT = pcall(function() return d:IsA("TextLabel") or d:IsA("TextButton") end)
+			if okT and isT then
+				local skip = false
+				if grid then pcall(function() skip = d:IsDescendantOf(grid) end) end
+				if not skip and own then pcall(function() skip = d:IsDescendantOf(own) end) end
+				if not skip then
+					local okV, vis = pcall(function() return d.Visible end)
+					if okV and vis ~= false then
+						local okX, txt = pcall(function() return d.Text end)
+						if okX and type(txt) == "string" and txt ~= "" then
+							out[#out + 1] = txt
+						end
+					end
+				end
+			end
+		end
+	end)
+	return out
+end
+
+INVX.smartScore = function(it)
+	local stats = (type(it) == "table" and it.stats) or {}
+	local score = 0
+	local rr = tonumber(stats.rarityRank) or tonumber(it and it.rank) or 0
+	score = score + rr * 1000000
+	local function numOf(key)
+		local s = stats[key]
+		if type(s) == "table" then return tonumber(s.num) or 0 end
+		return 0
+	end
+	local function decade(v)
+		if v <= 0 then return 0 end
+		return math.log(v + 1) / 2.302585
+	end
+	score = score + math.min(900000, decade(numOf("damage")) * 45000)
+	score = score + math.min(400000, decade(numOf("health")) * 15000)
+	score = score + math.min(900000, decade(numOf("money")) * 40000)
+	score = score + math.min(500000, decade(numOf("luck")) * 30000)
+	score = score + math.min(200000, decade(numOf("speed")) * 8000)
+	score = score + math.min(150000, decade(numOf("value")) * 8000)
+	local boost = tonumber(stats.boostNum) or 0
+	if boost > 0 then score = score + math.min(600000, boost * 1000) end
+	if type(stats.mutated) == "string" and stats.mutated ~= "" then
+		score = score + 500000
+		local ml = stats.mutated:lower()
+		if ml:find("rainbow", 1, true) or ml:find("secret", 1, true) or ml:find("divine", 1, true)
+			or ml:find("godly", 1, true) or ml:find("shiny", 1, true) then
+			score = score + 300000
+		end
+	end
+	local count = tonumber(tostring(it and it.count or ""):match("%d+")) or 0
+	score = score + math.min(count, 99) * 10
+	local cat = tostring(it and it.cat or ""):upper()
+	local catMul = 1
+	if cat:find("UNIT", 1, true) then
+		catMul = 1
+	elseif cat:find("GEAR", 1, true) or cat:find("AURA", 1, true) then
+		catMul = 0.9
+	elseif cat:find("PACK", 1, true) then
+		catMul = 0.85
+	elseif cat:find("MOUNT", 1, true) then
+		catMul = 0.7
+	elseif cat:find("ITEM", 1, true) then
+		catMul = 0.6
+	end
+	return math.floor(score * catMul)
+end
+
+INVX.bestLine = function(it)
+	if type(it) ~= "table" then return "-" end
+	local stats = it.stats or {}
+	local bits = {}
+	for _, k in ipairs(INVX.STAT_ORDER) do
+		local s = stats[k]
+		if type(s) == "table" and type(s.text) == "string" and s.text ~= "" then
+			bits[#bits + 1] = (INVX.STAT_LABEL[k] or string.upper(k)) .. " " .. tostring(s.text)
+		end
+	end
+	if type(stats.mutated) == "string" and stats.mutated ~= "" then
+		bits[#bits + 1] = "MUT " .. tostring(stats.mutated)
+	end
+	if #bits == 0 then return "-" end
+	return clip(table.concat(bits, " · "), 36)
+end
+
+INVX.scanInventoryAll = function(maxDetail)
+	maxDetail = tonumber(maxDetail) or 8
+	local okOpen, inv, whyOpen = INVX.ensureOpen()
+	if not okOpen or not inv or not inventoryVisible(inv) then
+		state.invText = tostring(whyOpen or "inventory closed")
 		if refreshInv then refreshInv() end
-		return false, "inventory closed"
+		if INVX.refreshRank then INVX.refreshRank() end
+		return false, state.invText
 	end
 	local tabs = INVX.findCategoryTabs()
 	local all = {}
+	local selected = 0
 	local function gather(cat)
 		local items = scanInventory()
 		if not items then return end
+		local grid = nil
+		pcall(function()
+			local sf = inv:FindFirstChild("ScrollingFrame", true)
+			if sf then grid = sf:FindFirstChild("UIGridFrame", true) or sf end
+		end)
 		for _, it in ipairs(items) do
 			local parts = it.texts
+			local stats = INVX.parseStats(parts)
+			local missing = stats.damage == nil and stats.health == nil and stats.money == nil
+				and stats.size == nil and stats.mutated == nil
+			if missing and selected < maxDetail and it.btn and it.btn.Parent and ui.root ~= nil and ui.root.Visible ~= false then
+				selected = selected + 1
+				pcall(function() pressButton(it.btn) end)
+				task.wait(0.12)
+				local deep = INVX.parseStats(INVX.panelTexts(inv, grid))
+				for k, v in pairs(deep) do
+					if type(k) == "string" and stats[k] == nil and k ~= "rarityRank" and k ~= "rarity" then
+						stats[k] = v
+					end
+				end
+				if (tonumber(deep.rarityRank) or 0) > (tonumber(stats.rarityRank) or 0) then
+					stats.rarityRank = deep.rarityRank
+					stats.rarity = deep.rarity
+				end
+			end
 			local label = it.name
 			for _, p in ipairs(parts) do
 				local pl = tostring(p)
 				if not pl:match("^%s*[xX]?%d+%s*$") and #pl > 0 then
-					label = pl
+					label = stripTags(pl)
 					break
 				end
 			end
 			all[#all + 1] = {
 				cat = cat, name = clip(label, 26), rawName = it.name,
-				count = INVX.countTextOf(parts), texts = parts, score = it.score, rank = it.rank,
-				img = INVX.itemImageOf(it.btn), btn = it.btn, key = it.key .. "|" .. cat,
+				count = INVX.countTextOf(parts), texts = parts, score = it.score,
+				rank = (tonumber(stats.rarityRank) or 0) > 0 and stats.rarityRank or it.rank,
+				stats = stats, img = INVX.itemImageOf(it.btn), btn = it.btn,
+				key = it.key .. "|" .. cat,
 			}
 		end
 	end
@@ -2414,17 +3179,34 @@ INVX.scanInventoryAll = function()
 	else
 		for _, t in ipairs(tabs) do
 			pcall(function() pressButton(t.btn) end)
-			task.wait(0.14)
+			task.wait(0.18)
 			gather(t.word)
 		end
+		if tabs[1] and tabs[1].btn then
+			pcall(function() pressButton(tabs[1].btn) end)
+			task.wait(0.1)
+		end
 	end
+	for _, it in ipairs(all) do
+		it.smart = INVX.smartScore(it)
+	end
+	table.sort(all, function(a, b)
+		if a.smart ~= b.smart then return a.smart > b.smart end
+		if a.score ~= b.score then return a.score > b.score end
+		return tostring(a.key) < tostring(b.key)
+	end)
 	for i, it in ipairs(all) do it.order = i end
 	state.invAll = all
 	state.invAllAt = os.clock()
 	state.invCount = #all
-	state.invText = ("%d items"):format(#all)
+	if #all == 0 then
+		state.invText = "inventory empty"
+	else
+		state.invText = ("%d items · %d stats read"):format(#all, selected)
+	end
 	if refreshInv then refreshInv() end
-	return true, ("%d items"):format(#all)
+	if INVX.refreshRank then INVX.refreshRank() end
+	return true, state.invText
 end
 
 INVX.equipItem = function(item)
@@ -2844,7 +3626,7 @@ local stealDefs = {
 	},
 	{
 		key = "antiAfk", title = "Anti-AFK (built in)",
-		sub = "Sends a Space key every 45s so Roblox never idles you out",
+		sub = "Sends a RightShift key every 45s so Roblox never idles you out",
 		get = function() return state.antiAfk ~= false end,
 		set = function(v)
 			state.antiAfk = v
@@ -2859,8 +3641,12 @@ local stealDefs = {
 		set = function(v)
 			state.autoLoad = v
 			if v then
-				queueAutoLoad()
-				log("auto load ON · queued after teleport", "green")
+				local okQ, whyQ = queueAutoLoad()
+				if okQ then
+					log("auto load ON · scanner queued after teleport", "green")
+				else
+					log("auto load ON · " .. tostring(whyQ), "amber")
+				end
 			else
 				log("auto load OFF", "muted")
 			end
@@ -2874,6 +3660,45 @@ local stealDefs = {
 			state.autoEquip = v
 			state.equipAt = 0
 			log(v and "auto equip ON" or "auto equip OFF", v and "green" or "muted")
+		end,
+	},
+	{
+		key = "autoScan", title = "Auto scan",
+		sub = "Ambient loop scans inventory, packs and remotes on its own timers",
+		get = function() return state.autoScan ~= false end,
+		set = function(v)
+			state.autoScan = v
+			if v then ui.invAutoAt = 0; ui.packAutoAt = 0; ui.remAutoAt = 0 end
+			log(v and "auto scan ON · ambient timers live" or "auto scan OFF · manual scan only", v and "green" or "muted")
+		end,
+	},
+	{
+		key = "autoTune", title = "Auto snap test",
+		sub = "A snap-back starts the speed ladder by itself (max 1 per 15s)",
+		get = function() return state.autoTune ~= false end,
+		set = function(v)
+			state.autoTune = v
+			ui.autoTunePending = false
+			log(v and "auto snap test ON" or "auto snap test OFF", v and "green" or "muted")
+		end,
+	},
+	{
+		key = "autoTrain", title = "Auto train · 2x train",
+		sub = "Walks with your own speed · too slow for the pack's NPC → treadmill + 2x train until fast enough",
+		get = function() return state.autoTrain ~= false end,
+		set = function(v)
+			state.autoTrain = v
+			log(v and "auto train ON · treadmill when too slow + 2x train" or "auto train OFF", v and "green" or "muted")
+		end,
+	},
+	{
+		key = "buyBest", title = "Buy best trail + best coach",
+		sub = "Presses the best affordable trail and coach in the shop (or the buy remotes) every 60s",
+		get = function() return state.buyOn == true end,
+		set = function(v)
+			state.buyOn = v
+			state.buyAt = 0
+			log(v and "best trail + coach buying ON" or "best trail + coach buying OFF", v and "green" or "muted")
 		end,
 	},
 }
@@ -3069,12 +3894,14 @@ end
 refreshMoveRows = function()
 	if not ui.moveRows then return end
 	local rows = ui.moveRows
-	rows.mode.Text = "hop · verified"
-	rows.pace.Text = ("%.2f · step %d studs"):format(move.pace, math.floor(move.step * move.pace + 0.5))
-	rows.rate.Text = ("%d studs/s · ceiling %d"):format(math.floor(move.rate * move.pace + 0.5), move.rate)
-	rows.hops.Text = ("%d hops · %d clean"):format(move.hops, move.clean)
+	local speed, speedSrc = 0, "none"
+	if PACKX and PACKX.speedNow then speed, speedSrc = PACKX.speedNow() end
+	rows.mode.Text = "walk · your own speed"
+	rows.pace.Text = ("%s speed (%s)"):format(fmt(speed), tostring(speedSrc))
+	rows.rate.Text = clip(tostring(state.trainText ~= "-" and state.trainText or "treadmill idle"), 34)
+	rows.hops.Text = ("%d walked · %d clean"):format(move.hops, move.clean)
 	rows.snaps.Text = ("%d snap-backs · %d blocked"):format(move.snaps, move.blocked)
-	rows.step.Text = ("%d studs (max %d)"):format(math.floor(move.step), move.singleMax)
+	rows.step.Text = clip(tostring(state.speedText ~= "-" and state.speedText or "need speed unknown"), 34)
 	rows.test.Text = tostring(state.testText)
 	if rows.adaptiveSw then rows.adaptiveSw.set(move.adaptive) end
 end
@@ -3126,6 +3953,7 @@ local function setTab(key)
 	if ui.dashView then ui.dashView.Visible = key == "dash" end
 	if ui.waveView then ui.waveView.Visible = key == "wave" end
 	if ui.invView then ui.invView.Visible = key == "inv" end
+	if ui.rankView then ui.rankView.Visible = key == "rank" end
 	if ui.sheet and ui.sheet.Visible then closeSheet() end
 	local render = tabRenderers[key]
 	if render then pcall(render) end
@@ -3281,6 +4109,7 @@ local function buildUI()
 		{ key = "ui", label = "UI", x = 214, w = 20 },
 		{ key = "dash", label = "DASH", x = 236, w = 34 },
 		{ key = "wave", label = "WAVE", x = 272, w = 34 },
+		{ key = "rank", label = "RANK", x = 308, w = 34 },
 	}
 	local tabY = EMBED and 3 or 0
 	for _, def in ipairs(tabDefs) do
@@ -3386,7 +4215,7 @@ local function buildUI()
 	new("TextLabel", {
 		Parent = ui.moveView, BackgroundTransparency = 1,
 		Position = UDim2.fromOffset(12, 7), Size = UDim2.fromOffset(300, 14),
-		Font = Enum.Font.Code, TextSize = 10, Text = "MOVE · verified hops · snap-back guard",
+		Font = Enum.Font.Code, TextSize = 10, Text = "MOVE · walking · your own speed",
 		TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.muted,
 	})
 	local testBtn = new("TextButton", {
@@ -3405,14 +4234,14 @@ local function buildUI()
 	local moveList, moveCanvas = scrollList(ui.moveView, "MoveList")
 	ui.moveList = moveList
 	ui.updateMoveCanvas = moveCanvas
-	addDesc(moveList, "Verified CFrame hops inside the rate budget — snap-backs lower the pace, clean hops raise it; TEST finds the fastest safe hop step.")
+	addDesc(moveList, "Pure walking with the game's own Humanoid:MoveTo and your real speed — no CFrame, no WalkSpeed writes. Too slow for the pack's NPC → treadmill + 2x train until fast enough.")
 	ui.moveRows = {
 		mode = addStatRow(moveList, 1, "MODE"),
-		pace = addStatRow(moveList, 2, "PACE"),
-		rate = addStatRow(moveList, 3, "RATE"),
-		hops = addStatRow(moveList, 4, "HOPS"),
+		pace = addStatRow(moveList, 2, "SPEED"),
+		rate = addStatRow(moveList, 3, "TREADMILL"),
+		hops = addStatRow(moveList, 4, "WALKED"),
 		snaps = addStatRow(moveList, 5, "SNAPS"),
-		step = addStatRow(moveList, 6, "SAFE STEP"),
+		step = addStatRow(moveList, 6, "NEED SPEED"),
 		test = addStatRow(moveList, 7, "TEST"),
 	}
 	local adaptDef = {
@@ -3544,6 +4373,7 @@ local function buildUI()
 		{ "move", "MOVE" }, { "snaps", "SNAPS" }, { "test", "SNAP TEST" },
 		{ "net", "NETWORK" }, { "claims", "CLAIMS" }, { "history", "HISTORY" },
 		{ "wave", "DUNGEON" }, { "drops", "DROPS" }, { "antiAfk", "ANTI-AFK" },
+		{ "train", "TRAIN · 2X" }, { "buy", "TRAIL · COACH" },
 		{ "error", "LAST ERROR" },
 	}
 	for i, d in ipairs(dashLabels) do
@@ -3624,7 +4454,7 @@ local function buildUI()
 		ui.waveRows[d[1]] = addStatRow(waveList, i, d[2])
 	end
 
-	-- INV view: live inventory tiles (icons copied from the game inventory) ----------
+	-- INV view: live inventory list, one card per unit / gear / item / aura / pack ----
 	makeView("invView", "InvView")
 	new("TextLabel", {
 		Parent = ui.invView, BackgroundTransparency = 1,
@@ -3636,7 +4466,7 @@ local function buildUI()
 		Parent = ui.invView, BackgroundTransparency = 1,
 		Position = UDim2.fromOffset(12, 16), Size = UDim2.fromOffset(300, 11),
 		Font = Enum.Font.Code, TextSize = 8,
-		Text = "open the game inventory · auto-scans every 4s",
+		Text = "opens by itself · reads units, gears, items, auras, packs · ranks",
 		TextTruncate = Enum.TextTruncate.AtEnd,
 		TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.muted,
 	})
@@ -3651,13 +4481,19 @@ local function buildUI()
 	})
 	corner(invScanBtn, 7)
 	invScanBtn.Activated:Connect(function()
+		if ui.invScanning then
+			log("inv scan already running", "amber")
+			return
+		end
+		ui.invScanning = true
 		task.spawn(function()
-			local ok, res = INVX.scanInventoryAll()
+			local ok, res = INVX.scanInventoryAll(16)
+			ui.invScanning = false
 			log("inv scan · " .. tostring(res), ok and "green" or "amber")
 		end)
 	end)
 	local invGrid = new("ScrollingFrame", {
-		Parent = ui.invView, Name = "InvGrid",
+		Parent = ui.invView, Name = "InvList",
 		BackgroundTransparency = 1, BorderSizePixel = 0,
 		Position = UDim2.fromOffset(0, HEAD_H),
 		Size = UDim2.fromOffset(BASE_W, LIST_H),
@@ -3668,19 +4504,73 @@ local function buildUI()
 		ClipsDescendants = true,
 	})
 	ui.invGrid = invGrid
-	local invLayout = new("UIGridLayout", { Parent = invGrid })
-	invLayout.CellSize = UDim2.fromOffset(192, 56)
-	invLayout.CellPadding = UDim2.fromOffset(8, 8)
+	local invLayout = new("UIListLayout", { Parent = invGrid })
 	invLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	invLayout.FillDirection = Enum.FillDirection.Vertical
+	invLayout.Padding = UDim.new(0, 8)
+	invLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
 	ui.updateInvCanvas = autoCanvas(invGrid, invLayout)
+	addDesc(invGrid, "The hub presses the game's inventory button by itself and reads every unit, gear, item, aura and pack. The best ones are selected once to read their real stats — SIZE · DMG · HP · MONEY · MUTATED — one card per item going down, best first. Tap a card to equip it · hold to copy.")
 	ui.invEmpty = new("TextLabel", {
 		Parent = ui.invView, BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(20, HEAD_H + 30),
-		Size = UDim2.fromOffset(BASE_W - 40, 60),
+		Position = UDim2.fromOffset(20, HEAD_H + 44),
+		Size = UDim2.fromOffset(BASE_W - 40, 80),
 		Font = Enum.Font.Gotham, TextSize = 12, TextWrapped = true,
-		Text = "Open your inventory in the game — items and units show here automatically.",
+		Text = "Opening the game inventory by itself…",
 		TextXAlignment = Enum.TextXAlignment.Center, TextColor3 = COLOR.muted,
 	})
+
+	-- RANK view: best things across every category (smart score) --------------------
+	makeView("rankView", "RankView")
+	new("TextLabel", {
+		Parent = ui.rankView, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 4), Size = UDim2.fromOffset(220, 14),
+		Font = Enum.Font.GothamBold, TextSize = 10, Text = "BEST · smart ranking",
+		TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.text,
+	})
+	ui.rankDesc = new("TextLabel", {
+		Parent = ui.rankView, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 16), Size = UDim2.fromOffset(280, 11),
+		Font = Enum.Font.Code, TextSize = 8, Text = "rarity + mutated + damage + money/s + health + size",
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.muted,
+	})
+	local rankScanBtn = new("TextButton", {
+		Parent = ui.rankView,
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0, HEAD_H / 2),
+		Size = UDim2.fromOffset(70, 24),
+		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
+		BackgroundColor3 = COLOR.raised,
+		Font = Enum.Font.GothamSemibold, TextSize = 9, Text = "RESCAN",
+		TextColor3 = COLOR.cyan,
+	})
+	corner(rankScanBtn, 7)
+	stroke(rankScanBtn, COLOR.line, 1)
+	rankScanBtn.Activated:Connect(function()
+		if ui.invScanning then
+			log("inv scan already running", "amber")
+			return
+		end
+		ui.invScanning = true
+		task.spawn(function()
+			local ok, res = INVX.scanInventoryAll(16)
+			ui.invScanning = false
+			log("inv scan · " .. tostring(res), ok and "green" or "amber")
+		end)
+	end)
+	local rankList, rankCanvas = scrollList(ui.rankView, "RankList")
+	ui.rankList = rankList
+	ui.updateRankCanvas = rankCanvas
+	addDesc(rankList, "Smart score = rarity + mutated + damage + money/s + health + size + boost. Every category is ranked best first — tap a card to equip it · hold to copy.")
+	ui.rankRows = {
+		all = addStatRow(rankList, 1, "BEST OVERALL"),
+		unit = addStatRow(rankList, 2, "BEST UNIT"),
+		gear = addStatRow(rankList, 3, "BEST GEAR"),
+		aura = addStatRow(rankList, 4, "BEST AURA"),
+		pack = addStatRow(rankList, 5, "BEST PACK"),
+		item = addStatRow(rankList, 6, "BEST ITEM"),
+	}
+	ui.rankEmpty = emptyLabel(ui.rankView, "Nothing ranked yet — the INV scan fills this by itself (or press RESCAN).")
 
 	-- log bar ----------------------------------------------------------------------
 	local logBar = new("Frame", {
@@ -4254,6 +5144,11 @@ refreshDash = function()
 		state.dropCount, state.rarestDrop and clip(state.rarestDrop.name, 22) or "-")
 	rows.antiAfk.Text = ("%s · %d ticks · equip %s"):format(
 		state.antiAfk and "ON" or "off", state.antiAfkTicks, clip(state.equipText, 20))
+	rows.train.Text = ("%s · %s"):format(
+		clip(tostring(state.trainText or "-"), 24), clip(tostring(state.speedText or "-"), 28))
+	rows.train.TextColor3 = (state.trainText and state.trainText ~= "-" and state.trainText:find("treadmill", 1, true)) and COLOR.amber or COLOR.muted
+	rows.buy.Text = tostring(state.buyText or "-")
+	rows.buy.TextColor3 = (state.buyOn and state.buyText and state.buyText ~= "-") and COLOR.cyan or COLOR.muted
 	if state.lastError and state.lastError ~= "" then
 		rows.error.Text = clip(state.lastError, 50)
 		rows.error.TextColor3 = COLOR.red
@@ -4304,17 +5199,29 @@ local function refreshWaveRows()
 	rows.equip.Text = tostring(state.equipText)
 end
 
-local function addInvTile(it, order)
-	local tile = new("TextButton", {
-		Parent = ui.invGrid, Name = "Tile", LayoutOrder = order,
-		Size = UDim2.fromOffset(192, 56),
+local function addInvTile(it, order, list, rankNo)
+	local parentList = list or ui.invGrid
+	if not parentList then return nil end
+	local stats = it.stats or {}
+	local mutated = type(stats.mutated) == "string" and stats.mutated ~= ""
+	local rarityRank = tonumber(stats.rarityRank) or tonumber(it.rank) or 0
+	local card = new("TextButton", {
+		Parent = parentList, Name = "InvCard", LayoutOrder = order,
+		Size = UDim2.fromOffset(CARD_W, 82),
 		BackgroundTransparency = 0, BorderSizePixel = 0, AutoButtonColor = false,
 		BackgroundColor3 = COLOR.surface, Text = "",
 	})
-	corner(tile, 10)
-	stroke(tile, (it.rank and it.rank > 0) and COLOR.amber or COLOR.line, 1)
+	corner(card, 10)
+	stroke(card, mutated and COLOR.amber or (rarityRank >= 9 and COLOR.violet or COLOR.line), 1)
+
+	new("TextLabel", {
+		Parent = card, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(10, 6), Size = UDim2.fromOffset(30, 12),
+		Font = Enum.Font.Code, TextSize = 8, Text = "#" .. tostring(rankNo or order),
+		TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.dim,
+	})
 	local icon = new("ImageLabel", {
-		Parent = tile, Position = UDim2.fromOffset(8, 8), Size = UDim2.fromOffset(40, 40),
+		Parent = card, Position = UDim2.fromOffset(10, 24), Size = UDim2.fromOffset(42, 42),
 		BackgroundTransparency = 1, Image = "", ScaleType = Enum.ScaleType.Fit,
 	})
 	corner(icon, 6)
@@ -4342,35 +5249,89 @@ local function addInvTile(it, order)
 			TextXAlignment = Enum.TextXAlignment.Center, TextColor3 = COLOR.muted,
 		})
 	end
+	if mutated then
+		local pill = new("TextLabel", {
+			Parent = card, Position = UDim2.fromOffset(CARD_W - 92, 8), Size = UDim2.fromOffset(82, 14),
+			BackgroundTransparency = 0, BorderSizePixel = 0, BackgroundColor3 = COLOR.amber,
+			Font = Enum.Font.GothamBold, TextSize = 8, Text = clip(string.upper(tostring(stats.mutated)), 12),
+			TextXAlignment = Enum.TextXAlignment.Center, TextColor3 = COLOR.bg,
+		})
+		corner(pill, 4)
+	end
 	new("TextLabel", {
-		Parent = tile, BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(54, 7), Size = UDim2.fromOffset(132, 15),
-		Font = Enum.Font.GothamSemibold, TextSize = 10,
+		Parent = card, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(62, 7), Size = UDim2.fromOffset(mutated and 236 or 324, 16),
+		Font = Enum.Font.GothamSemibold, TextSize = 12,
 		Text = tostring(it.name), TextXAlignment = Enum.TextXAlignment.Left,
 		TextTruncate = Enum.TextTruncate.AtEnd, TextColor3 = COLOR.text,
 	})
 	local sub = tostring(it.cat or "")
 	if it.count and it.count ~= "" then sub = sub .. " · " .. it.count end
+	if type(stats.rarity) == "string" and stats.rarity ~= "" then
+		sub = sub .. " · " .. string.upper(tostring(stats.rarity))
+	end
 	new("TextLabel", {
-		Parent = tile, BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(54, 24), Size = UDim2.fromOffset(132, 13),
-		Font = Enum.Font.Code, TextSize = 9, Text = sub,
+		Parent = card, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(62, 24), Size = UDim2.fromOffset(CARD_W - 76, 11),
+		Font = Enum.Font.Code, TextSize = 8, Text = sub,
 		TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
 		TextColor3 = COLOR.muted,
 	})
+	local boxes = {}
+	for _, k in ipairs(INVX.STAT_ORDER) do
+		local s = stats[k]
+		if type(s) == "table" and type(s.text) == "string" and s.text ~= "" and #boxes < 4 then
+			boxes[#boxes + 1] = { label = INVX.STAT_LABEL[k] or string.upper(k), value = clip(s.text, 10) }
+		end
+	end
+	if #boxes == 0 then
+		local info = "-"
+		for _, raw in ipairs(it.texts or {}) do
+			local clean = stripTags(raw)
+			if clean ~= "" and not clean:match("^%s*[xX]?%d+%s*$") then
+				info = clip(clean, 12)
+				break
+			end
+		end
+		boxes[1] = { label = "INFO", value = info }
+	end
+	local bx = 58
+	for _, b in ipairs(boxes) do
+		local box = new("Frame", {
+			Parent = card, Position = UDim2.fromOffset(bx, 40), Size = UDim2.fromOffset(80, 18),
+			BackgroundTransparency = 0, BorderSizePixel = 0, BackgroundColor3 = COLOR.panel,
+		})
+		corner(box, 4)
+		stroke(box, COLOR.line, 1)
+		new("TextLabel", {
+			Parent = box, BackgroundTransparency = 1,
+			Position = UDim2.fromOffset(5, 3), Size = UDim2.fromOffset(30, 12),
+			Font = Enum.Font.Code, TextSize = 8, Text = tostring(b.label),
+			TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.dim,
+		})
+		new("TextLabel", {
+			Parent = box, BackgroundTransparency = 1,
+			AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -5, 0.5, 0),
+			Size = UDim2.fromOffset(44, 12),
+			Font = Enum.Font.Code, TextSize = 8, Text = tostring(b.value),
+			TextXAlignment = Enum.TextXAlignment.Right, TextTruncate = Enum.TextTruncate.AtEnd,
+			TextColor3 = COLOR.cyan,
+		})
+		bx = bx + 84
+	end
 	new("TextLabel", {
-		Parent = tile, BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(54, 38), Size = UDim2.fromOffset(132, 11),
+		Parent = card, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(58, 63), Size = UDim2.fromOffset(CARD_W - 70, 10),
 		Font = Enum.Font.Code, TextSize = 8, Text = "tap = equip · hold = copy",
 		TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = COLOR.dim,
 	})
 	local pressStart = nil
-	tile.InputBegan:Connect(function(input)
+	card.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 			pressStart = os.clock()
 		end
 	end)
-	tile.Activated:Connect(function()
+	card.Activated:Connect(function()
 		local held = pressStart and (os.clock() - pressStart) or 0
 		pressStart = nil
 		if held >= 0.45 then
@@ -4384,40 +5345,120 @@ local function addInvTile(it, order)
 			log("equip · " .. tostring(msg), ok and "green" or "amber")
 		end
 	end)
-	return tile
+	card.MouseEnter:Connect(function() card.BackgroundColor3 = COLOR.raised end)
+	card.MouseLeave:Connect(function() card.BackgroundColor3 = COLOR.surface end)
+	return card
 end
 
 refreshInv = function()
 	if not ui.invGrid or not ui.invEmpty then return end
+	local list = state.invAll or {}
+	local best = list[1]
 	if ui.invDesc then
-		ui.invDesc.Text = ("%s · %s"):format(
-			tostring(state.invText),
-			state.invAllAt > 0 and ("%.0fs ago"):format(os.clock() - state.invAllAt) or "auto-scans every 4s")
+		ui.invDesc.Text = ("%s · best %s"):format(
+			tostring(state.invText or "-"),
+			best and clip(tostring(best.name) .. " [" .. tostring(best.cat or "?") .. "]", 20) or "-")
 	end
 	for _, child in ipairs(ui.invGrid:GetChildren()) do
-		if child:IsA("GuiObject") then child:Destroy() end
+		if child.Name == "InvCard" then child:Destroy() end
 	end
-	local list = state.invAll or {}
 	local shown = 0
 	for i, it in ipairs(list) do
 		if i > 96 then break end
-		shown = shown + 1
-		addInvTile(it, i)
+		if addInvTile(it, i, ui.invGrid, i) then shown = shown + 1 end
 	end
 	ui.invEmpty.Visible = shown == 0
 	if shown == 0 then
-		if state.invText == "inventory closed" then
-			ui.invEmpty.Text = "Inventory is closed in the game — open it once and this tab fills itself."
+		local why = tostring(state.invText or "")
+		if why == "inventory not found" then
+			ui.invEmpty.Text = "No inventory in this game yet — the hub keeps looking and opens it as soon as it appears."
+		elseif why == "inventory closed" then
+			ui.invEmpty.Text = "The inventory button was not found in the game UI — open the inventory once; every scan after that opens it by itself."
+		elseif why == "inventory empty" then
+			ui.invEmpty.Text = "The inventory is open but empty — packs, units, gears, items and auras appear here as soon as you get one."
 		else
-			ui.invEmpty.Text = "Open your inventory in the game — items and units show here automatically."
+			ui.invEmpty.Text = "Opening the game inventory by itself — every unit, gear, item, aura and pack lands here with its real stats."
 		end
 	end
 	if ui.updateInvCanvas then task.defer(ui.updateInvCanvas) end
 end
 
-tabRenderers.steal = function() refreshStealRows() end
+INVX.refreshRank = function()
+	if not ui.rankList or not ui.rankRows then return end
+	local list = state.invAll or {}
+	local rows = ui.rankRows
+	local bestBy = {}
+	local top = nil
+	for _, it in ipairs(list) do
+		if not top then top = it end
+		local cat = tostring(it.cat or ""):upper()
+		local slot = nil
+		if cat:find("UNIT", 1, true) then
+			slot = "unit"
+		elseif cat:find("GEAR", 1, true) then
+			slot = "gear"
+		elseif cat:find("AURA", 1, true) then
+			slot = "aura"
+		elseif cat:find("PACK", 1, true) then
+			slot = "pack"
+		elseif cat:find("ITEM", 1, true) then
+			slot = "item"
+		end
+		if slot and not bestBy[slot] then bestBy[slot] = it end
+	end
+	local function put(label, it)
+		if not label then return end
+		if it then
+			label.Text = ("#%d %s · %s"):format(tonumber(it.order) or 0, clip(tostring(it.name), 14), INVX.bestLine(it))
+			label.TextColor3 = COLOR.cyan
+		else
+			label.Text = "-"
+			label.TextColor3 = COLOR.muted
+		end
+	end
+	put(rows.all, top)
+	put(rows.unit, bestBy.unit)
+	put(rows.gear, bestBy.gear)
+	put(rows.aura, bestBy.aura)
+	put(rows.pack, bestBy.pack)
+	put(rows.item, bestBy.item)
+	if ui.rankDesc then
+		ui.rankDesc.Text = ("%d scanned · smart = rarity + mutated + stats"):format(#list)
+	end
+	for _, child in ipairs(ui.rankList:GetChildren()) do
+		if child.Name == "InvCard" then child:Destroy() end
+	end
+	local shown = 0
+	for index, it in ipairs(list) do
+		if index > 40 then break end
+		if addInvTile(it, 20 + index, ui.rankList, index) then shown = shown + 1 end
+	end
+	if ui.rankEmpty then ui.rankEmpty.Visible = shown == 0 end
+	if ui.updateRankCanvas then task.defer(ui.updateRankCanvas) end
+end
+
+tabRenderers.steal = function()
+	refreshStealRows()
+	if not state.stealOn and #(state.packs or {}) == 0 and not ui.sceneAuto and not state.busy then
+		ui.sceneAuto = true
+		task.spawn(function()
+			state.packs = scanPacks(false)
+			state.scannedAt = os.clock()
+			refreshPackList()
+			if refreshDash then refreshDash() end
+			ui.sceneAuto = false
+		end)
+	end
+end
 tabRenderers.packs = function() refreshPackList() end
-tabRenderers.inv = function() refreshInv() end
+tabRenderers.inv = function()
+	ui.invAutoAt = 0
+	refreshInv()
+end
+tabRenderers.rank = function()
+	ui.invAutoAt = 0
+	INVX.refreshRank()
+end
 tabRenderers.move = function() refreshMoveRows() end
 tabRenderers.remotes = function() refreshRemotes() end
 tabRenderers.ui = function() refreshUiList() end
@@ -4563,16 +5604,44 @@ local function startAmbient()
 			end
 			antiAfkTick(now)
 			autoEquipTick(now)
-			do
+			if state.buyOn and now >= (state.buyAt or 0) then
+				state.buyAt = now + 60
+				task.spawn(function()
+					local okC, whyC = PACKX.buyBest("coach")
+					log("best coach · " .. tostring(whyC), okC and "green" or "amber")
+					task.wait(0.3)
+					local okT, whyT = PACKX.buyBest("trail")
+					log("best trail · " .. tostring(whyT), okT and "green" or "amber")
+					state.buyText = clip("coach " .. tostring(whyC) .. " · trail " .. tostring(whyT), 60)
+					if refreshDash then refreshDash() end
+				end)
+			end
+			if state.autoScan ~= false then
 				if now >= (ui.invAutoAt or 0) then
 					ui.invAutoAt = now + 4
-					local inv = findInventoryRoot()
-					if inv and inventoryVisible(inv) and not ui.invScanning then
-						ui.invScanning = true
-						task.spawn(function()
-							INVX.scanInventoryAll()
-							ui.invScanning = false
-						end)
+					if not ui.invScanning and not ui.invOpening then
+						local inv = findInventoryRoot()
+						local onInv = ui.tab == "inv" or ui.tab == "rank"
+						local shown = ui.root ~= nil and ui.root.Visible ~= false
+						if shown then
+							pcall(function()
+								local p = ui.root
+								local depth = 0
+								while p and depth < 6 do
+									if p.Visible == false then shown = false; break end
+									p = p.Parent
+									depth = depth + 1
+								end
+							end)
+						end
+						local wantOpen = (onInv and shown) or state.autoEquip
+						if (inv and inventoryVisible(inv)) or wantOpen then
+							ui.invScanning = true
+							task.spawn(function()
+								INVX.scanInventoryAll(onInv and 8 or 4)
+								ui.invScanning = false
+							end)
+						end
 					end
 				end
 				if now >= (ui.packAutoAt or 0) then
@@ -4614,7 +5683,7 @@ local function startAmbient()
 				ui.snapsSeen = move.snaps
 				ui.autoTunePending = true
 			end
-			if ui.autoTunePending and not state.busy and not move.testing and now >= (ui.autoTuneAt or 0) then
+			if state.autoTune ~= false and ui.autoTunePending and not state.busy and not move.testing and now >= (ui.autoTuneAt or 0) then
 				ui.autoTunePending = false
 				ui.autoTuneAt = now + 15
 				state.aiFixes = (state.aiFixes or 0) + 1
@@ -4698,7 +5767,10 @@ local function boot()
 		refreshPackList()
 		refreshDash()
 		refreshWaveRows()
-		if state.autoLoad then queueAutoLoad() end
+		if state.autoLoad then
+			local okQ, whyQ = queueAutoLoad()
+			if not okQ then log("auto load · " .. tostring(whyQ), "amber") end
+		end
 		if type(HOST) == "table" then
 			HOST.stop = function()
 				ui.halt = true
@@ -4710,6 +5782,10 @@ local function boot()
 		setStatus("READY", "green")
 		log(("PACK tab ready · %d remotes · anti-afk %s · auto load %s"):format(
 			#allRemotes(), state.antiAfk and "ON" or "off", state.autoLoad and "ON" or "off"), "green")
+		if state.autoLoad then
+			log(("auto load restored · steal %s · claim %s · sell %s · inv auto-opens"):format(
+				state.stealOn and "ON" or "off", state.claimOn and "ON" or "off", state.sellOn and "ON" or "off"), "cyan")
+		end
 		return
 	end
 
@@ -4733,7 +5809,16 @@ local function boot()
 	refreshPackList()
 	refreshDash()
 	refreshWaveRows()
-	if state.autoLoad then queueAutoLoad() end
+	if state.autoLoad then
+		local okQ, whyQ = queueAutoLoad()
+		if okQ then
+			log("auto load · scanner queued after teleport", "cyan")
+		else
+			log("auto load · " .. tostring(whyQ), "amber")
+		end
+		log(("auto load restored · steal %s · claim %s · sell %s"):format(
+			state.stealOn and "ON" or "off", state.claimOn and "ON" or "off", state.sellOn and "ON" or "off"), "cyan")
+	end
 
 	api = {
 		show = function() setWindowVisible(true) end,
