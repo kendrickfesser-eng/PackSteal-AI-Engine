@@ -1160,6 +1160,25 @@ local function walkTo(target, opts)
 	return false, "timeout"
 end
 
+local function computeWaypoints(from, to)
+	local PS = nil
+	pcall(function() PS = service("PathfindingService") end)
+	if not PS then return nil, nil end
+	local waypoints, path = nil, nil
+	pcall(function()
+		path = PS:CreatePath({
+			AgentRadius = 2, AgentHeight = 5, AgentCanJump = true,
+			AgentMaxSlope = 50, WaypointSpacing = 5,
+		})
+		path:ComputeAsync(from, to)
+		if path.Status == Enum.PathStatus.Success then
+			waypoints = path:GetWaypoints()
+		end
+	end)
+	if waypoints and #waypoints > 1 then return waypoints, path end
+	return nil, path
+end
+
 local function travelTo(target, opts)
 	opts = opts or {}
 	local arrive = opts.arrive or 7
@@ -1171,6 +1190,9 @@ local function travelTo(target, opts)
 	local sideUntil = 0
 	local sideDir = 1
 	local nextRay = 0
+	local nextPath = 0
+	local waypoints = nil
+	local wpIndex = 2
 	local rayParams = nil
 	pcall(function()
 		rayParams = RaycastParams.new()
@@ -1200,32 +1222,71 @@ local function travelTo(target, opts)
 			task.wait(0.1)
 			return false, "fell"
 		end
-		-- game's own movement only: Humanoid:MoveTo at the player's own speed.
-		-- the ray only looks ahead for anything in the way (it never writes to the body)
+		-- tap-to-follow: set the point to run at, then run there at the player's own speed
+		-- (Humanoid:MoveTo only). PathfindingService routes around walls; the ray looks ahead.
+		local now = os.clock()
 		local flat = Vector3.new(target.X - r.Position.X, 0, target.Z - r.Position.Z)
 		local goal = target
-		local now = os.clock()
 		if flat.Magnitude > 0.1 then
 			local dir = flat.Unit
+			if waypoints == nil or now >= nextPath then
+				nextPath = now + 2.5
+				local wps = computeWaypoints(r.Position, target)
+				waypoints = wps
+				wpIndex = 2
+				if not waypoints then
+					move.lastStatus = "walk direct"
+				end
+			end
+			local jumped = false
+			if waypoints then
+				local wp = waypoints[wpIndex]
+				while wp do
+					local near = flatDist(r.Position, wp.Position) <= 3.5
+					local isJump = wp.Action == Enum.PathWaypointAction.Jump
+					if isJump then
+						jumped = true
+						pcall(function()
+							h.Jump = true
+							h:ChangeState(Enum.HumanoidStateType.Jumping)
+						end)
+					end
+					if near and not isJump then
+						wpIndex = wpIndex + 1
+						wp = waypoints[wpIndex]
+					else
+						break
+					end
+				end
+				if wp then goal = wp.Position end
+			end
 			if now >= nextRay then
 				nextRay = now + 0.12
 				pcall(function()
 					if rayParams then
 						rayParams.FilterDescendantsInstances = { r.Parent }
-						local hit = workspace:Raycast(r.Position + Vector3.new(0, 2, 0), dir * 7, rayParams)
-						if hit and hit.Instance and now >= sideUntil then
-							sideDir = -sideDir
-							sideUntil = now + 0.6
-							move.lastStatus = "obstacle " .. tostring(hit.Instance.Name)
-							pcall(function()
-								h.Jump = true
-								h:ChangeState(Enum.HumanoidStateType.Jumping)
-							end)
+						local look = Vector3.new(goal.X - r.Position.X, 0, goal.Z - r.Position.Z)
+						if look.Magnitude > 0.2 then
+							local hit = workspace:Raycast(r.Position + Vector3.new(0, 2, 0), look.Unit * 6, rayParams)
+							if hit and hit.Instance then
+								if waypoints == nil and now >= sideUntil then
+									sideDir = -sideDir
+									sideUntil = now + 0.5
+									move.lastStatus = "obstacle " .. tostring(hit.Instance.Name)
+								end
+								if not jumped then
+									jumped = true
+									pcall(function()
+										h.Jump = true
+										h:ChangeState(Enum.HumanoidStateType.Jumping)
+									end)
+								end
+							end
 						end
 					end
 				end)
 			end
-			if now < sideUntil then
+			if waypoints == nil and now < sideUntil then
 				goal = r.Position + Vector3.new(-dir.Z, 0, dir.X) * sideDir * 10 + dir * 5
 			end
 		end
@@ -1239,10 +1300,11 @@ local function travelTo(target, opts)
 				blockedAt = os.clock()
 				move.hops = move.hops + 1
 				move.clean = move.clean + 1
-			elseif os.clock() - blockedAt > 0.8 and os.clock() >= sideUntil then
+			elseif os.clock() - blockedAt > 0.8 then
 				blockedAt = os.clock()
+				nextPath = 0
 				sideDir = -sideDir
-				sideUntil = os.clock() + 0.6
+				sideUntil = os.clock() + 0.5
 				pcall(function()
 					h.Jump = true
 					h:ChangeState(Enum.HumanoidStateType.Jumping)
@@ -3349,52 +3411,78 @@ INVX.catOf = function(inst)
 	return "UNITS"
 end
 
--- workaround scan: read the game's unit cards straight out of PlayerGui, open or hidden
+-- workaround scan: read the game's unit cards straight out of PlayerGui, open or hidden.
+-- it finds the "Lvl N" / "N ¥" labels, then walks up to the first ancestor that also
+-- holds the artwork — the card root can be a button, a frame or an image.
 INVX.collectCards = function()
 	local pg = guiRoot()
 	if not pg then return {} end
 	local own = INVX.ownScreen()
-	local cards = {}
+	local cards, seen, labels = {}, {}, {}
 	local n = 0
 	pcall(function()
 		for _, d in ipairs(pg:GetDescendants()) do
 			n = n + 1
 			if n > 14000 then break end
-			local okB, isB = pcall(function() return d:IsA("GuiButton") end)
-			if okB and isB then
-				local skip = false
-				if own then pcall(function() skip = d:IsDescendantOf(own) end) end
-				if not skip then
-					local texts = {}
-					local imgs = 0
-					pcall(function()
-						for _, c in ipairs(d:GetDescendants()) do
-							if #texts >= 24 and imgs >= 1 then break end
-							local okL, isL = pcall(function() return c:IsA("TextLabel") or c:IsA("TextButton") end)
-							if okL and isL then
-								local okX, t = pcall(function() return c.Text end)
-								if okX and type(t) == "string" and t ~= "" and #texts < 24 then texts[#texts + 1] = t end
-							end
-							if imgs < 1 then
-								local okI, isI = pcall(function() return c:IsA("ImageLabel") or c:IsA("ImageButton") end)
-								if okI and isI then imgs = imgs + 1 end
-							end
-						end
-					end)
-					if #texts > 0 then
-						local hasLvl, hasYen = false, false
-						for _, t in ipairs(texts) do
-							if t:match("[Ll][Vv][Ll]?%.?%s*%d+") then hasLvl = true end
-							if t:find("¥", 1, true) then hasYen = true end
-						end
-						if hasLvl or (hasYen and imgs > 0) then
-							cards[#cards + 1] = { btn = d, texts = texts, cat = INVX.catOf(d) }
-						end
+			local okT, isT = pcall(function() return d:IsA("TextLabel") or d:IsA("TextButton") end)
+			if okT and isT then
+				local okX, text = pcall(function() return d.Text end)
+				if okX and type(text) == "string" and text ~= "" then
+					if text:match("[Ll][Vv][Ll]?%.?%s*%d+") or text:find("¥", 1, true) then
+						labels[#labels + 1] = d
 					end
 				end
 			end
 		end
 	end)
+	local function isOwn(inst)
+		local skip = false
+		if own then pcall(function() skip = inst:IsDescendantOf(own) end) end
+		return skip
+	end
+	for _, label in ipairs(labels) do
+		if not isOwn(label) then
+			local card = nil
+			local cur = label
+			for _ = 1, 5 do
+				cur = cur and cur.Parent
+				if not cur or cur == pg then break end
+				local hasImage, textCount = false, 0
+				pcall(function()
+					for _, c in ipairs(cur:GetDescendants()) do
+						if c:IsA("TextLabel") or c:IsA("TextButton") then textCount = textCount + 1 end
+						if not hasImage and (c:IsA("ImageLabel") or c:IsA("ImageButton")) then
+							local okI, img = pcall(function() return c.Image end)
+							if okI and type(img) == "string" and img ~= "" then hasImage = true end
+						end
+					end
+				end)
+				if hasImage and textCount >= 2 then
+					card = cur
+					break
+				end
+			end
+			if card and not seen[card] then
+				seen[card] = true
+				local texts, image = {}, nil
+				pcall(function()
+					for _, c in ipairs(card:GetDescendants()) do
+						if #texts < 20 and (c:IsA("TextLabel") or c:IsA("TextButton")) then
+							local okX, t = pcall(function() return c.Text end)
+							if okX and type(t) == "string" and t ~= "" then texts[#texts + 1] = t end
+						end
+						if image == nil and (c:IsA("ImageLabel") or c:IsA("ImageButton")) then
+							local okI, img = pcall(function() return c.Image end)
+							if okI and type(img) == "string" and img ~= "" then image = img end
+						end
+					end
+				end)
+				if #texts > 0 then
+					cards[#cards + 1] = { btn = card, texts = texts, image = image, cat = INVX.catOf(card) }
+				end
+			end
+		end
+	end
 	return cards
 end
 
@@ -3443,10 +3531,53 @@ INVX.mountDashboard = function()
 	return true
 end
 
+INVX.findUnitsButton = function()
+	local pg = guiRoot()
+	if not pg then return nil end
+	local own = INVX.ownScreen()
+	local found = nil
+	pcall(function()
+		for _, d in ipairs(pg:GetDescendants()) do
+			if not found and d:IsA("GuiButton") then
+				local skip = false
+				if own then pcall(function() skip = d:IsDescendantOf(own) end) end
+				if not skip then
+					local vis = true
+					pcall(function() vis = d.Visible ~= false end)
+					if vis then
+						local hay = ""
+						pcall(function() hay = tostring(d.Name):lower() end)
+						pcall(function() if type(d.Text) == "string" then hay = hay .. " " .. d.Text:lower() end end)
+						if hay:find("units", 1, true) then
+							if not hay:find("search", 1, true) and not hay:find("equip", 1, true) then
+								found = d
+								break
+							end
+						end
+					end
+				end
+			end
+		end
+	end)
+	return found
+end
+
 INVX.scanInventoryAll = function(maxDetail)
 	state.invText = "scanning…"
 	if INVX.invHead then INVX.invHead() end
 	local cards = INVX.collectCards()
+	if #cards == 0 and os.clock() >= (ui.invNudgeAt or 0) then
+		-- the game builds its Units cards when the screen is first shown: tap UNITS, read, tap again
+		ui.invNudgeAt = os.clock() + 15
+		local btn = INVX.findUnitsButton()
+		if btn then
+			pcall(function() pressButton(btn) end)
+			task.wait(0.35)
+			cards = INVX.collectCards()
+			pcall(function() pressButton(btn) end)
+			task.wait(0.12)
+		end
+	end
 	local all = {}
 	local selected = 0
 	for _, card in ipairs(cards) do
@@ -3467,11 +3598,22 @@ INVX.scanInventoryAll = function(maxDetail)
 		end
 		local inc = (stats.income and tonumber(stats.income.num)) or 0
 		local rr = tonumber(stats.rarityRank) or 0
+		local equipped = false
+		for _, raw in ipairs(parts) do
+			local lo = tostring(raw):lower()
+			if raw == "✓" or raw == "✔" or (lo:find("equipped", 1, true) and not lo:find("unequipped", 1, true)) then
+				equipped = true
+				break
+			end
+		end
+		local img = nil
+		if card.image then img = { image = card.image } end
+		if not img then img = INVX.itemImageOf(card.btn) end
 		all[#all + 1] = {
 			cat = card.cat, name = clip(label, 26), rawName = tostring(card.btn.Name or label),
 			count = INVX.countTextOf(parts), texts = parts,
 			score = inc + rr * 100, rank = rr, stats = stats,
-			img = INVX.itemImageOf(card.btn), btn = card.btn,
+			equipped = equipped, img = img, btn = card.btn,
 			key = (tostring(card.btn.Name) .. "|" .. tostring(label) .. "|" .. table.concat(parts, "|")):lower(),
 		}
 	end
@@ -5920,10 +6062,7 @@ end
 tabRenderers.packs = function() refreshPackList() end
 tabRenderers.inv = function()
 	ui.invAutoAt = 0
-	if ui.collectionApp then return end
-	if not INVX.mountDashboard() then
-		refreshInv()
-	end
+	refreshInv()
 end
 tabRenderers.rank = function()
 	ui.invAutoAt = 0
